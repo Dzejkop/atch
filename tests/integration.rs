@@ -1,0 +1,1826 @@
+//! Hermetic end-to-end tests: two daemons in two temp data directories.
+//!
+//! Both daemons bind loopback with the offline preset ([`RelaySetting::Disabled`]),
+//! so there is no DNS discovery and no relay: peers connect only through the
+//! direct addresses carried in their tickets. Nothing here touches the network.
+
+use std::{
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use ach::{
+    attachment::Attachment,
+    crypto::RoomSecret,
+    daemon::{
+        Daemon, DaemonConfig,
+        net::{RelaySetting, deliver},
+        protocol::{Draft, MessageBody},
+        rooms::SYNC_MAX_ENTRIES,
+        rpc::bind_socket,
+    },
+    db::Db,
+    ipc::{
+        AcceptParams, AcceptResult, Client, ErrorKind, Frame, IdentityResult, Method, PeersResult,
+        RecvParams, RecvResult, Response, RoomCreateParams, RoomInviteParams, RoomJoinParams,
+        RoomLeaveResult, RoomListResult, RoomNameParams, RoomResult, RoomSummary, SendFileParams,
+        SendParams, SendResult, SubscribeParams,
+    },
+    model::{Channel, Message, MessageKind, Nonce, PeerAlias, RoomName, Target, Timestamp},
+    paths::Paths,
+    room::RoomTicket,
+    sync::{SyncFrame, VersionVector, Watermark},
+};
+use iroh_tickets::endpoint::EndpointTicket;
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A uniquely named temp directory, removed on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ach-it-{}-{unique}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A node's data directory with an initialised identity.
+struct Node {
+    _dir: TempDir,
+    paths: Paths,
+}
+
+async fn make_node(tag: &str) -> Node {
+    let dir = TempDir::new(tag);
+    let paths = Paths::with_data_dir(dir.path()).expect("paths fit in the socket limit");
+    paths.ensure_data_dir().expect("data dir");
+    paths.ensure_db_file().expect("db file");
+    let db = Db::open(paths.db_file()).await.expect("open db");
+    db.ensure_identity(Some(tag.to_owned()))
+        .await
+        .expect("identity");
+    db.shutdown().await;
+    Node { _dir: dir, paths }
+}
+
+fn loopback() -> Option<SocketAddr> {
+    Some("127.0.0.1:0".parse().expect("loopback addr"))
+}
+
+async fn start(node: &Node, bind: Option<SocketAddr>) -> Daemon {
+    Daemon::start(DaemonConfig {
+        paths: node.paths.clone(),
+        relay: RelaySetting::Disabled,
+        bind_addr: bind,
+    })
+    .await
+    .expect("the daemon starts")
+}
+
+async fn start_on(node: &Node, port: u16) -> Daemon {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("fixed addr");
+    start(node, Some(addr)).await
+}
+
+async fn client(node: &Node) -> Client {
+    Client::connect(node.paths.socket_file())
+        .await
+        .expect("connect to the daemon")
+}
+
+/// The IPv4 loopback port advertised in a ticket.
+fn loopback_port(ticket: &EndpointTicket) -> u16 {
+    ticket
+        .endpoint_addr()
+        .ip_addrs()
+        .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+        .map(SocketAddr::port)
+        .expect("the ticket carries a loopback address")
+}
+
+async fn identity(client: &mut Client) -> IdentityResult {
+    client.call(Method::Identity, ()).await.expect("identity")
+}
+
+async fn accept(client: &mut Client, ticket: &EndpointTicket, alias: Option<&str>) {
+    let alias = alias.map(|alias| PeerAlias::parse(alias).expect("alias"));
+    let _: AcceptResult = client
+        .call(
+            Method::Accept,
+            AcceptParams {
+                ticket: ticket.clone(),
+                alias,
+            },
+        )
+        .await
+        .expect("accept");
+}
+
+/// Drains the backlog without waiting.
+async fn recv_now(client: &mut Client) -> Vec<Message> {
+    let result: RecvResult = client
+        .call(
+            Method::Recv,
+            RecvParams {
+                wait: false,
+                ..RecvParams::default()
+            },
+        )
+        .await
+        .expect("recv");
+    result.messages
+}
+
+/// Waits for the next message, collecting any streamed events plus the terminal
+/// response. Panics on an error response so a failure is loud.
+async fn recv_wait(client: &mut Client, timeout: Duration) -> Vec<Message> {
+    let id = client
+        .send(
+            Method::Recv,
+            RecvParams {
+                wait: true,
+                timeout_ms: Some(timeout.as_millis().min(u128::from(u64::MAX)) as u64),
+                room: None,
+                dm: None,
+            },
+        )
+        .await
+        .expect("send recv");
+    let mut messages = Vec::new();
+    loop {
+        match client.next_frame().await.expect("read a frame") {
+            None => panic!("the daemon closed the connection while waiting"),
+            Some(Frame::Event(event)) => {
+                messages.push(serde_json::from_value(event.data).expect("a message event"));
+            }
+            Some(Frame::Response(Response::Ok { result, id: rid })) if rid == Some(id) => {
+                let result: RecvResult = serde_json::from_value(result).expect("recv result");
+                messages.extend(result.messages);
+                return messages;
+            }
+            Some(Frame::Response(Response::Error { error, .. })) => {
+                panic!("recv failed: {error:?}");
+            }
+            Some(Frame::Response(_)) => continue,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dm_round_trip_is_delivered_exactly_once() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let sent: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                body: "hello".into(),
+            },
+        )
+        .await
+        .expect("send");
+    assert_eq!(sent.delivered_to, vec![b_id.peer_id]);
+
+    let received = recv_wait(&mut cb, Duration::from_secs(10)).await;
+    assert_eq!(received.len(), 1, "exactly one delivery");
+    assert_eq!(received[0].body, "hello");
+    assert_eq!(received[0].sender_id, a_id.peer_id);
+    assert_eq!(received[0].recipient_id, Some(b_id.peer_id));
+
+    assert!(
+        recv_now(&mut cb).await.is_empty(),
+        "the read cursor means a second recv returns nothing"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_envelope_is_stored_once() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, None).await;
+    accept(&mut cb, &a_id.ticket, None).await;
+
+    // Deliver the same content-addressed envelope twice over the real wire.
+    let envelope = Draft::new(
+        a_id.peer_id,
+        b_id.peer_id,
+        Channel::Dm,
+        MessageBody::text("dup"),
+        1,
+        Timestamp::now(),
+        Nonce::generate().unwrap(),
+    )
+    .seal(&a_daemon.identity().secret_key);
+
+    deliver(a_daemon.endpoint(), &b_id.ticket, &envelope)
+        .await
+        .expect("first delivery");
+    deliver(a_daemon.endpoint(), &b_id.ticket, &envelope)
+        .await
+        .expect("replayed delivery is acknowledged, not rejected");
+
+    let received = recv_wait(&mut cb, Duration::from_secs(5)).await;
+    assert_eq!(
+        received.len(),
+        1,
+        "a duplicate must not create a second row"
+    );
+    assert_eq!(received[0].body, "dup");
+    assert!(recv_now(&mut cb).await.is_empty());
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untrusted_peers_envelope_is_rejected() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+
+    // B trusts A, but A has not accepted B.
+    accept(&mut cb, &a_id.ticket, None).await;
+
+    let envelope = Draft::new(
+        b_id.peer_id,
+        a_id.peer_id,
+        Channel::Dm,
+        MessageBody::text("sneaky"),
+        1,
+        Timestamp::now(),
+        Nonce::generate().unwrap(),
+    )
+    .seal(&b_daemon.identity().secret_key);
+
+    let outcome = deliver(b_daemon.endpoint(), &a_id.ticket, &envelope).await;
+    assert!(
+        outcome.is_err(),
+        "an envelope from an untrusted peer must not be acknowledged"
+    );
+    assert!(
+        recv_now(&mut ca).await.is_empty(),
+        "nothing from the untrusted peer may be stored"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outbox_entry_survives_the_peer_being_down() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let port = loopback_port(&a_id.ticket);
+    let a_ticket = a_id.ticket.clone();
+
+    // A goes down; B queues a DM it cannot deliver yet.
+    a_daemon.shutdown().await;
+    let sent: SendResult = cb
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Ticket(Box::new(a_ticket)),
+                body: "offline hello".into(),
+            },
+        )
+        .await
+        .expect("queue while the peer is down");
+    assert_eq!(sent.delivered_to, vec![a_id.peer_id]);
+
+    // Wait for B to have actually tried and failed, rather than sleeping blindly.
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    let mut attempted = false;
+    for _ in 0..300 {
+        let pending = b_db.pending_outbox(10).await.expect("pending outbox");
+        if pending.iter().any(|entry| entry.attempts > 0) {
+            attempted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    b_db.shutdown().await;
+    assert!(
+        attempted,
+        "the outbox should have attempted delivery while the peer was down"
+    );
+
+    // A returns on the same port; B's retry lands without a manual nudge.
+    let a_daemon = start_on(&a, port).await;
+    let received = recv_wait(&mut client(&a).await, Duration::from_secs(30)).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].body, "offline hello");
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sending_to_an_unknown_room_reports_not_found() {
+    let a = make_node("a").await;
+    let a_daemon = start(&a, loopback()).await;
+    let mut ca = client(&a).await;
+
+    let error = ca
+        .call::<_, SendResult>(
+            Method::Send,
+            SendParams {
+                target: Target::Room(RoomName::parse("general").unwrap()),
+                body: "hi".into(),
+            },
+        )
+        .await
+        .expect_err("a room we do not hold cannot be sent to");
+    let rpc = error.as_rpc().expect("an RPC error");
+    assert_eq!(rpc.kind, ErrorKind::NotFound);
+
+    a_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recv_wait_streams_an_event_over_the_socket() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    // A starts waiting before B sends anything.
+    let id = ca
+        .send(
+            Method::Recv,
+            RecvParams {
+                wait: true,
+                timeout_ms: Some(10_000),
+                room: None,
+                dm: None,
+            },
+        )
+        .await
+        .expect("send recv");
+
+    let _: SendResult = cb
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("alice").unwrap()),
+                body: "streamed".into(),
+            },
+        )
+        .await
+        .expect("send");
+
+    let mut streamed = None;
+    loop {
+        match ca.next_frame().await.expect("read a frame").expect("open") {
+            Frame::Event(event) => {
+                streamed = Some(serde_json::from_value::<Message>(event.data).expect("message"));
+            }
+            Frame::Response(Response::Ok { id: rid, .. }) if rid == Some(id) => break,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert_eq!(streamed.expect("an event was streamed").body, "streamed");
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_request_response_over_a_real_socket() {
+    let a = make_node("a").await;
+    let a_daemon = start(&a, loopback()).await;
+    let mut ca = client(&a).await;
+
+    let pong: serde_json::Value = ca.call(Method::Ping, ()).await.expect("ping");
+    assert!(pong.is_null());
+
+    let who = identity(&mut ca).await;
+    assert_eq!(who.peer_id, a_daemon.local_peer());
+
+    let peers: PeersResult = ca.call(Method::Peers, ()).await.expect("peers");
+    assert!(peers.peers.is_empty());
+
+    // An unknown method is answered, not dropped.
+    let error = ca
+        .call::<_, serde_json::Value>(Method::Other("frobnicate".into()), ())
+        .await
+        .expect_err("unknown method");
+    assert_eq!(error.as_rpc().unwrap().kind, ErrorKind::NotImplemented);
+
+    // The connection still works afterwards.
+    let _: serde_json::Value = ca.call(Method::Ping, ()).await.expect("ping again");
+
+    a_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribe_streams_events() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    ca.send(
+        Method::Subscribe,
+        SubscribeParams {
+            room: None,
+            dm: None,
+        },
+    )
+    .await
+    .expect("subscribe");
+
+    let _: SendResult = cb
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("alice").unwrap()),
+                body: "sub".into(),
+            },
+        )
+        .await
+        .expect("send");
+
+    let frame = ca.next_frame().await.expect("read a frame").expect("open");
+    match frame {
+        Frame::Event(event) => {
+            let message: Message = serde_json::from_value(event.data).expect("message");
+            assert_eq!(message.body, "sub");
+        }
+        other => panic!("expected an event, got {other:?}"),
+    }
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rpc_socket_is_private() {
+    let a = make_node("a").await;
+    let a_daemon = start(&a, loopback()).await;
+
+    let mode = std::fs::metadata(a_daemon.socket_path())
+        .expect("socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "the socket must not be world-readable");
+
+    a_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_rpc_line_is_answered_with_an_error() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let a = make_node("a").await;
+    let a_daemon = start(&a, loopback()).await;
+
+    let stream = tokio::net::UnixStream::connect(a_daemon.socket_path())
+        .await
+        .expect("connect");
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+
+    // Garbage that is not a request.
+    write.write_all(b"this is not json\n").await.expect("write");
+    // A well-formed request right after it must still be served.
+    write
+        .write_all(b"{\"id\":9,\"method\":\"ping\",\"params\":null}\n")
+        .await
+        .expect("write");
+
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("read");
+    let response: Response = serde_json::from_str(&line).expect("a response line");
+    assert_eq!(
+        response.as_error().expect("an error").kind,
+        ErrorKind::InvalidRequest
+    );
+
+    line.clear();
+    reader.read_line(&mut line).await.expect("read");
+    let response: Response = serde_json::from_str(&line).expect("a response line");
+    assert!(
+        matches!(response, Response::Ok { id: Some(9), .. }),
+        "the connection must survive a malformed line, got {response:?}"
+    );
+
+    a_daemon.shutdown().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_socket_is_reclaimed_but_a_live_one_is_not() {
+    let dir = TempDir::new("sock");
+    let path = dir.path().join("daemon.sock");
+
+    // A leftover socket file: bind then drop leaves the file behind.
+    {
+        let _listener = tokio::net::UnixListener::bind(&path).expect("bind a stale socket");
+    }
+
+    let listener = bind_socket(&path)
+        .await
+        .expect("the stale socket is reclaimed");
+
+    let error = bind_socket(&path)
+        .await
+        .expect_err("a live daemon must not be displaced");
+    assert!(
+        error.to_string().contains("already listening"),
+        "unexpected error: {error}"
+    );
+
+    drop(listener);
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency and the CLI binary
+// ---------------------------------------------------------------------------
+
+/// The `ach` binary built alongside these tests.
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ach")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_identical_sends_are_distinct_messages() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+
+    // Every send is byte-identical except for the nonce, and they all race.
+    const SENDS: usize = 40;
+    let socket = a.paths.socket_file().to_path_buf();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..SENDS {
+        let socket = socket.clone();
+        tasks.spawn(async move {
+            let mut client = Client::connect(&socket).await.expect("connect");
+            let sent: SendResult = client
+                .call(
+                    Method::Send,
+                    SendParams {
+                        target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                        body: "SAME-BODY".into(),
+                    },
+                )
+                .await
+                .expect("send");
+            sent.message_id
+        });
+    }
+    let mut ids = Vec::with_capacity(SENDS);
+    while let Some(result) = tasks.join_next().await {
+        ids.push(result.expect("the send task panicked"));
+    }
+    assert_eq!(ids.len(), SENDS);
+
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(
+        unique.len(),
+        SENDS,
+        "every concurrent send must have its own id"
+    );
+
+    // Every send must be both stored and queued; a dropped insert would leave a
+    // queued-outbox row missing here.
+    let db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let pending = db.pending_outbox(u32::MAX).await.expect("pending outbox");
+    assert_eq!(pending.len(), SENDS, "every send must be stored and queued");
+    db.shutdown().await;
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_keeps_a_trailing_json_flag_out_of_the_stored_body() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+
+    let output = tokio::process::Command::new(cli_bin())
+        .args(["send", "@bob", "hi", "there", "--json"])
+        .env("ACH_DATA_DIR", a.paths.data_dir())
+        .output()
+        .await
+        .expect("run the CLI");
+    assert!(
+        output.status.success(),
+        "the CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    let sent: SendResult = serde_json::from_str(stdout.trim()).expect("a JSON send result");
+
+    let db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let stored = db
+        .message(sent.message_id)
+        .await
+        .expect("read")
+        .expect("stored");
+    assert_eq!(
+        stored.body, "hi there",
+        "the global `--json` flag must not become body text"
+    );
+    db.shutdown().await;
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_follow_exits_on_a_rejected_filter() {
+    let a = make_node("a").await;
+    let a_daemon = start(&a, loopback()).await;
+
+    let mut child = tokio::process::Command::new(cli_bin())
+        .args(["recv", "--follow", "--dm", "nobody"])
+        .env("ACH_DATA_DIR", a.paths.data_dir())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the CLI");
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("`recv --follow` must not hang on a rejected filter")
+        .expect("wait for the CLI");
+    assert!(
+        !status.success(),
+        "a rejected filter must make `recv --follow` exit non-zero"
+    );
+
+    a_daemon.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Rooms
+// ---------------------------------------------------------------------------
+
+/// Lowercase hex, for asserting a secret never appears in rendered output.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+async fn create_room(client: &mut Client, name: &str) -> RoomSummary {
+    let result: RoomResult = client
+        .call(
+            Method::RoomCreate,
+            RoomCreateParams {
+                name: RoomName::parse(name).unwrap(),
+            },
+        )
+        .await
+        .expect("create room");
+    result.room
+}
+
+async fn room_list(client: &mut Client) -> Vec<RoomSummary> {
+    let result: RoomListResult = client.call(Method::RoomList, ()).await.expect("list rooms");
+    result.rooms
+}
+
+/// Waits for a room to appear locally (an invite arriving is asynchronous).
+async fn wait_for_room(client: &mut Client, name: &str, timeout: Duration) -> RoomSummary {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(room) = room_list(client)
+            .await
+            .into_iter()
+            .find(|room| room.name.as_str() == name)
+        {
+            return room;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "room `{name}` never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn invite(client: &mut Client, room: &str, alias: &str) {
+    let _: ach::ipc::RoomInviteResult = client
+        .call(
+            Method::RoomInvite,
+            RoomInviteParams {
+                room: RoomName::parse(room).unwrap(),
+                alias: PeerAlias::parse(alias).unwrap(),
+            },
+        )
+        .await
+        .expect("invite");
+}
+
+/// One `recv --room` round: drained backlog plus anything streamed while waiting.
+/// Returns whatever arrived before the timeout expires.
+async fn recv_room_once(client: &mut Client, room: &str, timeout: Duration) -> Vec<Message> {
+    let id = client
+        .send(
+            Method::Recv,
+            RecvParams {
+                wait: true,
+                timeout_ms: Some(timeout.as_millis().min(u128::from(u64::MAX)) as u64),
+                room: Some(RoomName::parse(room).unwrap()),
+                dm: None,
+            },
+        )
+        .await
+        .expect("send recv");
+    let mut messages = Vec::new();
+    loop {
+        match client.next_frame().await.expect("read a frame") {
+            None => return messages,
+            Some(Frame::Event(event)) => {
+                messages.push(serde_json::from_value(event.data).expect("a room message"));
+            }
+            Some(Frame::Response(Response::Ok { result, id: rid })) if rid == Some(id) => {
+                let result: RecvResult = serde_json::from_value(result).expect("recv result");
+                messages.extend(result.messages);
+                return messages;
+            }
+            // A timeout is an ordinary empty result for our purposes.
+            Some(Frame::Response(Response::Error { .. })) => return messages,
+            Some(Frame::Response(_)) => continue,
+        }
+    }
+}
+
+/// Collects at least `count` room messages, or whatever arrives before `timeout`.
+async fn recv_room_until(
+    client: &mut Client,
+    room: &str,
+    count: usize,
+    timeout: Duration,
+) -> Vec<Message> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut all = Vec::new();
+    while all.len() < count {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let batch = recv_room_once(client, room, remaining).await;
+        if batch.is_empty() {
+            break;
+        }
+        all.extend(batch);
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_message_reaches_both_members_over_gossip() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    assert_eq!(room.members, 1, "the creator is the only member so far");
+    assert!(room.has_key);
+    assert!(
+        !serde_json::to_string(&room).unwrap().contains("secret"),
+        "a room summary must never carry the key"
+    );
+
+    invite(&mut ca, "general", "bob").await;
+
+    // The key travels over the DM and the invitee installs the room itself.
+    let b_room = wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+    assert_eq!(b_room.id, room.id, "both sides agree on the room");
+    assert!(b_room.has_key, "the invite must deliver the room key");
+
+    let sent: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Room(RoomName::parse("general").unwrap()),
+                body: "hello room".into(),
+            },
+        )
+        .await
+        .expect("send to the room");
+    assert_eq!(sent.delivered_to, vec![b_id.peer_id]);
+
+    let received = recv_room_until(&mut cb, "general", 1, Duration::from_secs(20)).await;
+    assert_eq!(received.len(), 1, "the member receives exactly once");
+    assert_eq!(
+        received[0].body, "hello room",
+        "the body is readable by a member"
+    );
+    assert_eq!(received[0].sender_id, a_id.peer_id);
+
+    // The same entry replayed into the store is a no-op: gossip and pull-sync
+    // both deliver it, so the log must dedupe by content-addressed id.
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    let entries = b_db
+        .room_entries_above(room.id, a_id.peer_id, 0)
+        .await
+        .expect("entries");
+    assert_eq!(entries.len(), 1, "delivered once, stored once");
+    assert!(
+        b_db.store_room_entry(&entries[0])
+            .await
+            .expect("replay")
+            .is_none(),
+        "a replayed entry must not store a second row"
+    );
+    b_db.shutdown().await;
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_member_catches_up_over_the_log() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let _room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    // B goes away entirely: no gossip, no sync.
+    let b_port = loopback_port(&b_id.ticket);
+    b_daemon.shutdown().await;
+
+    // A keeps writing into the log while B is offline.
+    for body in ["while you were away", "still here"] {
+        let _: SendResult = ca
+            .call(
+                Method::Send,
+                SendParams {
+                    target: Target::Room(RoomName::parse("general").unwrap()),
+                    body: body.into(),
+                },
+            )
+            .await
+            .expect("send while offline");
+    }
+
+    // B returns on the same port; the log sync pulls both entries.
+    let b_daemon = start_on(&b, b_port).await;
+    let mut cb = client(&b).await;
+    let received = recv_room_until(&mut cb, "general", 2, Duration::from_secs(30)).await;
+    let bodies: Vec<&str> = received.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "the offline member must catch up from the log: {bodies:?}"
+    );
+    assert!(bodies.contains(&"while you were away"));
+    assert!(bodies.contains(&"still here"));
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_member_cannot_read_the_room() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let c = make_node("c").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+    let c_daemon = start(&c, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let mut cc = client(&c).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    let c_id = identity(&mut cc).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut ca, &c_id.ticket, Some("carol")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    accept(&mut cc, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    let _: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Room(RoomName::parse("general").unwrap()),
+                body: "members only".into(),
+            },
+        )
+        .await
+        .expect("send");
+
+    // C never installed the room, so it cannot even address it.
+    let error = cc
+        .call::<_, RoomResult>(
+            Method::RoomShow,
+            RoomNameParams {
+                room: RoomName::parse("general").unwrap(),
+            },
+        )
+        .await
+        .expect_err("a non-member has no such room");
+    assert_eq!(error.as_rpc().unwrap().kind, ErrorKind::NotFound);
+
+    // Even as a trusted peer, C cannot pull the room's log: the sync handler
+    // refuses a non-member.
+    let connection = c_daemon
+        .endpoint()
+        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .await
+        .expect("dial the sync ALPN");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+    let hello = serde_json::to_vec(&SyncFrame::Hello {
+        v: 1,
+        room_id: room.id,
+        vector: VersionVector::new(),
+    })
+    .unwrap();
+    let mut framed = (hello.len() as u32).to_be_bytes().to_vec();
+    framed.extend_from_slice(&hello);
+    send.write_all(&framed).await.expect("write hello");
+    let _ = send.finish();
+
+    let mut header = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut header)).await {
+        // A closed the stream without answering: nothing leaked.
+        Ok(Err(_)) => {}
+        Err(_) => panic!("the sync handler neither answered nor closed"),
+        Ok(Ok(_)) => {
+            let len = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; len];
+            recv.read_exact(&mut body).await.expect("read the frame");
+            let frame: SyncFrame = serde_json::from_slice(&body).expect("a sync frame");
+            assert!(
+                !matches!(frame, SyncFrame::Entries { .. }),
+                "a non-member must never receive log entries: {frame:?}"
+            );
+        }
+    }
+
+    // And without the key the ciphertext is unreadable.
+    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let secret = a_db
+        .room(room.id)
+        .await
+        .expect("room")
+        .expect("stored")
+        .secret
+        .expect("a key");
+    let entries = a_db
+        .room_entries_above(room.id, a_id.peer_id, 0)
+        .await
+        .expect("entries");
+    assert_eq!(entries.len(), 1);
+    assert!(
+        ach::crypto::open_message(&RoomSecret::from_bytes([0u8; 32]), &entries[0]).is_err(),
+        "a wrong key must not open the entry"
+    );
+    let opened = ach::crypto::open_message(&secret, &entries[0]).expect("the real key opens");
+    assert_eq!(opened.body, "members only");
+    a_db.shutdown().await;
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+    c_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_show_and_list_never_leak_the_key() {
+    let a = make_node("a").await;
+    let a_daemon = start(&a, loopback()).await;
+    let mut ca = client(&a).await;
+
+    let room = create_room(&mut ca, "general").await;
+
+    let listed: RoomListResult = ca.call(Method::RoomList, ()).await.expect("list");
+    assert_eq!(listed.rooms.len(), 1);
+    assert_eq!(listed.rooms[0].id, room.id);
+
+    let secret_hex = {
+        let db = Db::open(a.paths.db_file()).await.expect("open the db");
+        let secret = db.room(room.id).await.unwrap().unwrap().secret.unwrap();
+        hex(secret.as_bytes())
+    };
+    let shown = serde_json::to_string(&listed).unwrap();
+    assert!(
+        !shown.contains(&secret_hex),
+        "the room key must not appear in RPC output"
+    );
+
+    a_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interior_gap_in_the_log_is_detected_and_backfilled() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    let b_port = loopback_port(&b_id.ticket);
+    b_daemon.shutdown().await;
+
+    // A writes three entries, numbered 1..3 for the author.
+    for body in ["one", "two", "three"] {
+        let _: SendResult = ca
+            .call(
+                Method::Send,
+                SendParams {
+                    target: Target::Room(RoomName::parse("general").unwrap()),
+                    body: body.into(),
+                },
+            )
+            .await
+            .expect("send");
+    }
+
+    // Give B only entries 1 and 3: the interior gap at 2 must stall the watermark
+    // while the observed maximum still records 3.
+    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let entries = a_db
+        .room_entries_above(room.id, a_id.peer_id, 0)
+        .await
+        .expect("A's entries");
+    assert_eq!(entries.len(), 3);
+    a_db.shutdown().await;
+
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    b_db.store_room_entry(&entries[0]).await.expect("store 1");
+    assert!(
+        b_db.store_room_entry(&entries[2])
+            .await
+            .expect("store 3")
+            .is_some()
+    );
+    let watermark = b_db
+        .room_watermark(room.id, a_id.peer_id)
+        .await
+        .expect("watermark");
+    assert_eq!(
+        watermark.contiguous, 1,
+        "the gap at 2 must stall the watermark"
+    );
+    assert_eq!(
+        watermark.observed_max, 3,
+        "but the high-water mark is visible"
+    );
+    b_db.shutdown().await;
+
+    // B returns; the next sync sees watermark 1, asks for entries above it, and
+    // fills the gap.
+    let b_daemon = start_on(&b, b_port).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let filled = loop {
+        let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+        let watermark = b_db
+            .room_watermark(room.id, a_id.peer_id)
+            .await
+            .expect("watermark");
+        let count = b_db
+            .room_entries_above(room.id, a_id.peer_id, 0)
+            .await
+            .expect("entries")
+            .len();
+        b_db.shutdown().await;
+        if watermark.contiguous == 3 && count == 3 {
+            break watermark;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gap was never backfilled: {watermark:?}, {count} entries"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(filled.observed_max, 3);
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Sync wire helpers
+// ---------------------------------------------------------------------------
+
+/// Writes one length-delimited JSON frame on an iroh stream, best effort.
+async fn write_sync_frame(send: &mut iroh::endpoint::SendStream, frame: &SyncFrame) {
+    let bytes = serde_json::to_vec(frame).expect("encode a sync frame");
+    let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+    framed.extend_from_slice(&bytes);
+    let _ = send.write_all(&framed).await;
+}
+
+/// Reads one length-delimited JSON frame from an iroh stream.
+async fn read_sync_frame(recv: &mut iroh::endpoint::RecvStream) -> SyncFrame {
+    let mut header = [0u8; 4];
+    recv.read_exact(&mut header)
+        .await
+        .expect("read a frame header");
+    let len = u32::from_be_bytes(header) as usize;
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.expect("read a frame");
+    serde_json::from_slice(&body).expect("decode a sync frame")
+}
+
+/// Reads frames until `Done`, returning every entry an `Entries` frame carried.
+async fn collect_sync_entries(recv: &mut iroh::endpoint::RecvStream) -> Vec<Message> {
+    let mut entries = Vec::new();
+    loop {
+        match read_sync_frame(recv).await {
+            SyncFrame::Vector { .. } => {}
+            SyncFrame::Entries { entries: frame, .. } => entries.extend(frame),
+            SyncFrame::Done => return entries,
+            other => panic!("unexpected sync frame: {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the adversarial review
+// ---------------------------------------------------------------------------
+
+/// Finding 1: a member cannot forge an entry attributed to another author on
+/// the sync path, even though the room key is symmetric.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    // B holds the (symmetric) room key and seals a body under A's
+    // `(room, sender, lamport)` associated data, but signs with B's own key
+    // while claiming A as the author.
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    let secret = b_db.room(room.id).await.unwrap().unwrap().secret.unwrap();
+    let b_secret = b_db.identity().await.unwrap().unwrap().secret_key;
+    let lamport = 999u64;
+    let body = secret
+        .seal_body(room.id, a_id.peer_id, lamport, "forged")
+        .unwrap();
+    let forged = Draft::new(
+        a_id.peer_id,
+        a_id.peer_id,
+        Channel::Room { room_id: room.id },
+        MessageBody {
+            kind: MessageKind::Text,
+            body,
+            blob_hash: None,
+        },
+        lamport,
+        Timestamp::now(),
+        Nonce::generate().unwrap(),
+    )
+    .seal(&b_secret)
+    .to_message();
+    b_db.shutdown().await;
+
+    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let before = a_db
+        .room_entries_above(room.id, a_id.peer_id, 0)
+        .await
+        .unwrap()
+        .len();
+    a_db.shutdown().await;
+
+    // Push the forgery into A's sync responder as B (a trusted member).
+    let connection = b_daemon
+        .endpoint()
+        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .await
+        .expect("dial the sync ALPN");
+    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
+    write_sync_frame(
+        &mut send,
+        &SyncFrame::Hello {
+            v: 1,
+            room_id: room.id,
+            vector: VersionVector::new(),
+        },
+    )
+    .await;
+    write_sync_frame(
+        &mut send,
+        &SyncFrame::Entries {
+            sender: a_id.peer_id,
+            entries: vec![forged],
+        },
+    )
+    .await;
+    write_sync_frame(&mut send, &SyncFrame::Done).await;
+    let _ = send.finish();
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let a_db = Db::open(a.paths.db_file()).await.expect("reopen A's db");
+    let after = a_db
+        .room_entries_above(room.id, a_id.peer_id, 0)
+        .await
+        .unwrap();
+    a_db.shutdown().await;
+    assert_eq!(before, after.len(), "a forged entry must not be stored");
+    assert!(
+        !after.iter().any(|entry| entry.lamport == lamport),
+        "the forged entry must not be in the log"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_dm_round_trip_preserves_binary_data() {
+    let a = make_node("file-a").await;
+    let b = make_node("file-b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let bytes = vec![0, 255, 1, 2, 0, 128];
+    let attachment = Attachment {
+        name: "payload.bin".into(),
+        bytes: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+    };
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    let _: SendResult = ca
+        .call(
+            Method::SendFile,
+            SendFileParams {
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                attachment: attachment.clone(),
+                blob_hash: hash.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let messages = recv_wait(&mut cb, Duration::from_secs(10)).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].kind, MessageKind::File);
+    assert_eq!(messages[0].blob_hash.as_deref(), Some(hash.as_str()));
+    let received: Attachment = serde_json::from_str(&messages[0].body).unwrap();
+    assert_eq!(received, attachment);
+    assert_eq!(received.decode().unwrap(), bytes);
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_reinvite_cannot_replace_an_existing_key() {
+    let node = make_node("room-key").await;
+    let daemon = start(&node, loopback()).await;
+    let mut c = client(&node).await;
+    let room = create_room(&mut c, "general").await;
+    let db = Db::open(node.paths.db_file()).await.unwrap();
+    let original = db.room(room.id).await.unwrap().unwrap();
+    let attacker = iroh::SecretKey::generate();
+    let inviter = EndpointTicket::new(iroh::EndpointAddr::new(attacker.public()));
+    let ticket = RoomTicket::new(
+        room.id,
+        RoomName::parse("general").unwrap(),
+        RoomSecret::generate().unwrap(),
+        inviter,
+    );
+
+    let error = c
+        .call::<_, RoomResult>(Method::RoomJoin, RoomJoinParams { ticket })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("different key"));
+    let stored = db.room(room.id).await.unwrap().unwrap();
+    assert_eq!(stored.secret, original.secret);
+
+    db.shutdown().await;
+    daemon.shutdown().await;
+}
+
+/// Finding 2: joining a room does not require the inviter to have been accepted
+/// first, and the install is atomic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_join_does_not_require_the_inviter_to_be_accepted() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    // B deliberately never runs `accept` for A.
+
+    let room = create_room(&mut ca, "general").await;
+
+    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let secret = a_db.room(room.id).await.unwrap().unwrap().secret.unwrap();
+    a_db.shutdown().await;
+    let ticket = RoomTicket::new(room.id, room.name.clone(), secret, a_id.ticket.clone());
+
+    let joined: RoomResult = cb
+        .call(Method::RoomJoin, RoomJoinParams { ticket })
+        .await
+        .expect("a join must not require the inviter to be accepted");
+    assert_eq!(joined.room.id, room.id);
+    assert!(joined.room.has_key, "the ticket delivers the room key");
+    assert!(
+        joined.room.members >= 2,
+        "the inviter must be recorded as a member"
+    );
+
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    let members = b_db.room_members(room.id).await.expect("members");
+    b_db.shutdown().await;
+    assert!(
+        members.contains(&a_id.peer_id),
+        "the inviter is a member on the joiner's side"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+/// Finding 3: a node that leaves a room stops serving and syncing it, so it
+/// receives nothing further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_a_room_stops_serving_and_syncing_it() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    let _: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Room(RoomName::parse("general").unwrap()),
+                body: "before leaving".into(),
+            },
+        )
+        .await
+        .expect("send");
+    let received = recv_room_until(&mut cb, "general", 1, Duration::from_secs(20)).await;
+    assert_eq!(received.len(), 1, "B is a member before leaving");
+
+    let left: RoomLeaveResult = cb
+        .call(
+            Method::RoomLeave,
+            RoomNameParams {
+                room: RoomName::parse("general").unwrap(),
+            },
+        )
+        .await
+        .expect("leave");
+    assert!(left.left);
+
+    // Dropping the topic subscriber unsubscribes asynchronously, so give the
+    // gossip actor a moment to settle before A publishes to the room.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let _: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Room(RoomName::parse("general").unwrap()),
+                body: "after leaving".into(),
+            },
+        )
+        .await
+        .expect("send");
+
+    // Read A's entries and push them into B's responder as A would.
+    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
+    let entries = a_db
+        .room_entries_above(room.id, a_id.peer_id, 0)
+        .await
+        .expect("A's entries");
+    assert_eq!(entries.len(), 2);
+    a_db.shutdown().await;
+
+    let connection = a_daemon
+        .endpoint()
+        .connect(b_id.ticket.clone(), ach::sync::ALPN)
+        .await
+        .expect("dial the sync ALPN");
+    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
+    write_sync_frame(
+        &mut send,
+        &SyncFrame::Hello {
+            v: 1,
+            room_id: room.id,
+            vector: VersionVector::new(),
+        },
+    )
+    .await;
+    write_sync_frame(
+        &mut send,
+        &SyncFrame::Entries {
+            sender: a_id.peer_id,
+            entries,
+        },
+    )
+    .await;
+    write_sync_frame(&mut send, &SyncFrame::Done).await;
+    let _ = send.finish();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    let count = b_db.room_entry_count(room.id).await.expect("count");
+    b_db.shutdown().await;
+    assert_eq!(
+        count, 1,
+        "a node that left must not store further room entries"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+/// Finding 4: an author's suffix larger than one frame is chunked, so a
+/// returning member still catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_log_suffix_is_chunked_and_still_catches_up() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let _room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    let b_port = loopback_port(&b_id.ticket);
+    b_daemon.shutdown().await;
+
+    // Three ~400 KiB bodies: the sealed, hex-encoded entries total more than the
+    // frame budget, so the responder must split them across frames.
+    let mut expected = Vec::new();
+    for index in 0..3 {
+        let body = format!("{index}:{}", "x".repeat(400_000));
+        let _: SendResult = ca
+            .call(
+                Method::Send,
+                SendParams {
+                    target: Target::Room(RoomName::parse("general").unwrap()),
+                    body: body.clone(),
+                },
+            )
+            .await
+            .expect("send a large body");
+        expected.push(body);
+    }
+    expected.sort();
+
+    let b_daemon = start_on(&b, b_port).await;
+    let mut cb = client(&b).await;
+
+    // Wait over RPC (not by reopening the daemon's database, which contends
+    // with its writes) for every chunked entry to arrive.
+    let received =
+        recv_room_until(&mut cb, "general", expected.len(), Duration::from_secs(60)).await;
+    let mut bodies: Vec<String> = received
+        .iter()
+        .map(|message| message.body.clone())
+        .collect();
+    bodies.sort();
+    assert_eq!(bodies, expected, "every chunked entry arrived intact");
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+/// Finding 5: the responder caps how much one exchange may store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_flood_is_capped() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
+    let secret = b_db.room(room.id).await.unwrap().unwrap().secret.unwrap();
+    let b_secret = b_db.identity().await.unwrap().unwrap().secret_key;
+    b_db.shutdown().await;
+
+    // B signs one entry per Lamport counter, more than the cap allows.
+    let total = SYNC_MAX_ENTRIES + 200;
+    let entries: Vec<Message> = (1..=total as u64)
+        .map(|lamport| {
+            let body = secret
+                .seal_body(room.id, b_id.peer_id, lamport, "flood")
+                .unwrap();
+            Draft::new(
+                b_id.peer_id,
+                b_id.peer_id,
+                Channel::Room { room_id: room.id },
+                MessageBody {
+                    kind: MessageKind::Text,
+                    body,
+                    blob_hash: None,
+                },
+                lamport,
+                Timestamp::now(),
+                Nonce::generate().unwrap(),
+            )
+            .seal(&b_secret)
+            .to_message()
+        })
+        .collect();
+
+    let connection = b_daemon
+        .endpoint()
+        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .await
+        .expect("dial the sync ALPN");
+    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
+    write_sync_frame(
+        &mut send,
+        &SyncFrame::Hello {
+            v: 1,
+            room_id: room.id,
+            vector: VersionVector::new(),
+        },
+    )
+    .await;
+    for chunk in entries.chunks(256) {
+        write_sync_frame(
+            &mut send,
+            &SyncFrame::Entries {
+                sender: b_id.peer_id,
+                entries: chunk.to_vec(),
+            },
+        )
+        .await;
+    }
+    write_sync_frame(&mut send, &SyncFrame::Done).await;
+    let _ = send.finish();
+
+    // Poll until the responder has stopped (it bails at the cap).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
+        let count = a_db.room_entry_count(room.id).await.expect("count");
+        a_db.shutdown().await;
+        if count >= SYNC_MAX_ENTRIES as i64 {
+            assert_eq!(
+                count, SYNC_MAX_ENTRIES as i64,
+                "a flood must be bounded by the per-exchange cap"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flood never reached the cap: {count} stored"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+/// Finding 6: a peer with a gap is sent the hole but not the entry it reports
+/// as already held, so the suffix is not re-transferred forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_with_a_gap_is_not_re_sent_the_entry_it_holds() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let room = create_room(&mut ca, "general").await;
+    invite(&mut ca, "general", "bob").await;
+    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
+
+    for body in ["one", "two", "three"] {
+        let _: SendResult = ca
+            .call(
+                Method::Send,
+                SendParams {
+                    target: Target::Room(RoomName::parse("general").unwrap()),
+                    body: body.into(),
+                },
+            )
+            .await
+            .expect("send");
+    }
+
+    // As B, claim contiguous = 1 and observed_max = 3: B holds 1 and 3, with a
+    // hole at 2. Only the hole (2) may be sent back, never the held 3.
+    let mut vector = VersionVector::new();
+    vector.set(
+        a_id.peer_id,
+        Watermark {
+            contiguous: 1,
+            observed_max: 3,
+        },
+    );
+    let connection = b_daemon
+        .endpoint()
+        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .await
+        .expect("dial the sync ALPN");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+    write_sync_frame(
+        &mut send,
+        &SyncFrame::Hello {
+            v: 1,
+            room_id: room.id,
+            vector,
+        },
+    )
+    .await;
+    // We have no entries of our own: send `Done` so the responder can move on
+    // to streaming its entries to us.
+    write_sync_frame(&mut send, &SyncFrame::Done).await;
+    let _ = send.finish();
+
+    let sent = collect_sync_entries(&mut recv).await;
+    let lamports: Vec<u64> = sent.iter().map(|entry| entry.lamport).collect();
+    assert_eq!(
+        lamports,
+        vec![2],
+        "only the hole is sent, not the observed maximum the peer holds"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
