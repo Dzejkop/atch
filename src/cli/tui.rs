@@ -15,15 +15,18 @@ use ratatui::{
 };
 
 use crate::{
-    cli::{CliError, connect, output},
-    ipc::{Method, RecvResult},
+    cli::{CliError, connect_to, output},
+    ipc::{HistoryParams, Method, RecvResult},
     model::Message,
+    paths::Paths,
 };
 
-pub async fn run() -> Result<(), CliError> {
-    let mut client = connect().await?;
+pub async fn run(paths: &Paths) -> Result<(), CliError> {
+    let mut client = connect_to(paths).await?;
     let mut messages = Vec::new();
-    let result: RecvResult = client.call(Method::History, ()).await?;
+    let result: RecvResult = client
+        .call(Method::History, HistoryParams::default())
+        .await?;
     messages.extend(result.messages);
 
     TerminalSession::start()?.run(&messages)
@@ -98,8 +101,10 @@ fn draw_loop(
                 content,
             );
             frame.render_widget(
-                Paragraph::new("q / Esc: close   Use `ach recv --follow` for a live agent feed")
-                    .style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(
+                    "q / Esc: close   Use `ach msg recv --follow` for a live agent feed",
+                )
+                .style(Style::default().fg(Color::DarkGray)),
                 footer,
             );
         })?;

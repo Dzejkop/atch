@@ -316,7 +316,7 @@ pub enum MessageKind {
     /// A room invite handed to a peer over an authenticated DM.
     ///
     /// The body is a [`crate::room::RoomTicket`] string; it never reaches
-    /// `ach recv` (see `db::messages`).
+    /// `ach msg recv` (see `db::messages`).
     RoomInvite,
 }
 
@@ -371,7 +371,7 @@ pub struct UnknownMessageKind(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustState {
-    /// Accepted by an explicit `ach accept`; DMs to this peer are allowed.
+    /// Accepted by an explicit `ach peer accept`; DMs to this peer are allowed.
     Trusted,
     /// Known but not accepted; sending is refused.
     Untrusted,
@@ -420,7 +420,7 @@ pub enum Channel {
 /// bookkeeping.
 ///
 /// Unlike [`Channel`], a DM channel is bound to a specific remote peer from
-/// *this* node's point of view, which is what `ach recv --dm <alias>` and
+/// *this* node's point of view, which is what `ach msg recv --dm <alias>` and
 /// per-peer read cursors need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelKey {
@@ -576,7 +576,7 @@ fn validate_name(s: &str) -> Result<String, NameError> {
 // Targets
 // ---------------------------------------------------------------------------
 
-/// A parsed destination for `ach send` / `ach recv`.
+/// A parsed destination for `ach msg send` / `ach msg recv`.
 ///
 /// Grammar (per the command surface):
 ///

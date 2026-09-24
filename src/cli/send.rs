@@ -1,12 +1,13 @@
-//! `ach send` — send to a room, alias or ad-hoc ticket.
+//! `ach msg send` — send to a room, alias or ad-hoc ticket.
 
 use std::io::{IsTerminal, Read};
 
 use crate::{
     attachment::Attachment,
-    cli::{CliError, connect, output},
+    cli::{CliError, connect_to, output},
     ipc::{Method, SendFileParams, SendParams, SendResult},
     model::Target,
+    paths::Paths,
 };
 
 /// Sends `body` to `target`.
@@ -14,6 +15,7 @@ use crate::{
 /// The body is the positional words joined by spaces; when there are none and
 /// stdin is not a terminal, the body is read from stdin instead.
 pub async fn run(
+    paths: &Paths,
     target: String,
     words: Vec<String>,
     file: Option<std::path::PathBuf>,
@@ -36,7 +38,7 @@ pub async fn run(
     } else {
         None
     };
-    let mut client = connect().await?;
+    let mut client = connect_to(paths).await?;
 
     let bar = output::spinner("sending");
     let result: Result<SendResult, _> = match file {

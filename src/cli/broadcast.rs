@@ -1,13 +1,15 @@
-//! `ach broadcast` — DM every trusted peer.
+//! `ach msg broadcast` — DM every trusted peer.
 
 use crate::{
     attachment::Attachment,
-    cli::{CliError, connect, output, send},
+    cli::{CliError, connect_to, output, send},
     ipc::{BroadcastFileParams, BroadcastParams, BroadcastResult, Method},
+    paths::Paths,
 };
 
 /// Queues `body` for every trusted peer.
 pub async fn run(
+    paths: &Paths,
     words: Vec<String>,
     file: Option<std::path::PathBuf>,
     json: bool,
@@ -29,7 +31,7 @@ pub async fn run(
         None
     };
 
-    let mut client = connect().await?;
+    let mut client = connect_to(paths).await?;
     let bar = output::spinner("broadcasting");
     let result: Result<BroadcastResult, _> = match file {
         Some((attachment, blob_hash)) => {

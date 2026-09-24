@@ -1,15 +1,21 @@
-//! `ach accept` — trust a peer by ticket and assign an alias.
+//! `ach peer accept` — trust a peer by ticket and assign an alias.
 
 use iroh_tickets::endpoint::EndpointTicket;
 
 use crate::{
-    cli::{CliError, connect, output},
+    cli::{CliError, connect_to, output},
     ipc::{AcceptParams, AcceptResult, Method},
     model::PeerAlias,
+    paths::Paths,
 };
 
 /// Accepts the peer named by `ticket`, optionally under `alias`.
-pub async fn run(ticket: String, alias: Option<String>, json: bool) -> Result<(), CliError> {
+pub async fn run(
+    paths: &Paths,
+    ticket: String,
+    alias: Option<String>,
+    json: bool,
+) -> Result<(), CliError> {
     let ticket: EndpointTicket = ticket
         .parse()
         .map_err(|error| CliError::Usage(format!("invalid endpoint ticket: {error}")))?;
@@ -21,7 +27,7 @@ pub async fn run(ticket: String, alias: Option<String>, json: bool) -> Result<()
         None => None,
     };
 
-    let mut client = connect().await?;
+    let mut client = connect_to(paths).await?;
     let bar = output::spinner("accepting the peer");
     let result: Result<AcceptResult, _> = client
         .call(Method::Accept, AcceptParams { ticket, alias })

@@ -8,14 +8,13 @@ use crate::{
 };
 
 /// Prints the daemon's status, or what can be read from disk when it is stopped.
-pub async fn run(json: bool) -> Result<(), CliError> {
-    let paths = Paths::resolve()?;
-    match connect_to(&paths).await {
+pub async fn run(paths: &Paths, json: bool) -> Result<(), CliError> {
+    match connect_to(paths).await {
         Ok(mut client) => {
             let status: StatusResult = client.call(Method::Status, ()).await?;
             render(&status, json)
         }
-        Err(_) => render(&offline_status(&paths).await?, json),
+        Err(_) => render(&offline_status(paths).await?, json),
     }
 }
 

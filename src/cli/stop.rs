@@ -1,4 +1,4 @@
-//! `ach stop` — ask the daemon to shut down and wait for the socket to go away.
+//! `ach daemon stop` — ask the daemon to shut down and wait for the socket to go away.
 
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,8 @@ use crate::{
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sends `stop` and waits until the daemon is gone.
-pub async fn run(json: bool) -> Result<(), CliError> {
-    let paths = Paths::resolve()?;
-    let mut client = connect_to(&paths).await.map_err(|_| {
+pub async fn run(paths: &Paths, json: bool) -> Result<(), CliError> {
+    let mut client = connect_to(paths).await.map_err(|_| {
         CliError::message(format!(
             "the daemon is not running (no socket at {})",
             paths.socket_file().display()
@@ -26,7 +25,7 @@ pub async fn run(json: bool) -> Result<(), CliError> {
     let _: Value = client.call(Method::Stop, ()).await?;
 
     let deadline = Instant::now() + STOP_TIMEOUT;
-    while daemon::is_running(&paths).await {
+    while daemon::is_running(paths).await {
         if Instant::now() >= deadline {
             return Err(CliError::message("the daemon did not stop in time"));
         }

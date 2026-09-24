@@ -481,7 +481,7 @@ impl<'de> Deserialize<'de> for EventKind {
 
 /// A pushed event: `{"event":"message","data":{…}}`.
 ///
-/// This is what `ach recv --follow`, the TUI and the web front end subscribe to.
+/// This is what `ach msg recv --follow`, the TUI and the web front end subscribe to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// The event kind.
@@ -589,6 +589,23 @@ pub struct SubscribeParams {
     pub room: Option<RoomName>,
     /// Restrict to a DM with the peer behind this alias.
     pub dm: Option<PeerAlias>,
+}
+
+/// Parameters for `history`.
+///
+/// The daemon resolves `room` and `dm` the same way [`RecvParams`] does; `room`
+/// wins when both are set. Reading history never advances a read cursor.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryParams {
+    /// Restrict to a room.
+    pub room: Option<RoomName>,
+    /// Restrict to a DM with the peer behind this alias.
+    pub dm: Option<PeerAlias>,
+    /// The newest messages to return; the daemon clamps it to its backlog limit.
+    pub limit: Option<u32>,
+    /// Return only messages past the channel's read cursor.
+    pub unread: bool,
 }
 
 /// Parameters for `room_create`.

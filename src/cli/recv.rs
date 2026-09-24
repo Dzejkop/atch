@@ -1,14 +1,15 @@
-//! `ach recv` — drain unread messages, wait for one, or follow the stream.
+//! `ach msg recv` — drain unread messages, wait for one, or follow the stream.
 
 use std::time::Duration;
 
 use crate::{
-    cli::{CliError, connect, output},
+    cli::{CliError, connect_to, output},
     ipc::{
         Client, Event, EventKind, Frame, Method, RecvParams, RecvResult, RequestId, Response,
         SubscribeParams,
     },
     model::{Message, PeerAlias, RoomName},
+    paths::Paths,
 };
 
 /// The `recv` flags.
@@ -31,8 +32,8 @@ pub struct RecvOptions {
 }
 
 /// Drains the backlog, waits for a message, or follows the stream.
-pub async fn run(options: RecvOptions) -> Result<(), CliError> {
-    let mut client = connect().await?;
+pub async fn run(paths: &Paths, options: RecvOptions) -> Result<(), CliError> {
+    let mut client = connect_to(paths).await?;
     let room = parse_room(options.room)?;
     let dm = parse_alias(options.dm)?;
 
@@ -98,7 +99,7 @@ fn print_event(event: &Event, json: bool) {
     }
 }
 
-fn print_messages(messages: &[Message], json: bool) -> Result<(), CliError> {
+pub(crate) fn print_messages(messages: &[Message], json: bool) -> Result<(), CliError> {
     for message in messages {
         if json {
             output::print_json(message)?;
@@ -109,7 +110,7 @@ fn print_messages(messages: &[Message], json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-fn parse_room(raw: Option<String>) -> Result<Option<RoomName>, CliError> {
+pub(crate) fn parse_room(raw: Option<String>) -> Result<Option<RoomName>, CliError> {
     raw.map(|raw| {
         RoomName::parse(&raw)
             .map_err(|error| CliError::Usage(format!("invalid room name: {error}")))
@@ -117,7 +118,7 @@ fn parse_room(raw: Option<String>) -> Result<Option<RoomName>, CliError> {
     .transpose()
 }
 
-fn parse_alias(raw: Option<String>) -> Result<Option<PeerAlias>, CliError> {
+pub(crate) fn parse_alias(raw: Option<String>) -> Result<Option<PeerAlias>, CliError> {
     raw.map(|raw| {
         PeerAlias::parse(&raw).map_err(|error| CliError::Usage(format!("invalid alias: {error}")))
     })

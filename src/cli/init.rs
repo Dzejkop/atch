@@ -16,9 +16,8 @@ use crate::{
 /// Idempotent: an existing identity is never overwritten. The ticket is the
 /// live one when the daemon is running; otherwise it is derived by binding the
 /// endpoint with the stored key just long enough to read its addresses, and the
-/// chosen UDP port is recorded so `ach start` reuses it.
-pub async fn run(name: Option<String>, json: bool) -> Result<(), CliError> {
-    let paths = Paths::resolve()?;
+/// chosen UDP port is recorded so `ach daemon start` reuses it.
+pub async fn run(paths: &Paths, name: Option<String>, json: bool) -> Result<(), CliError> {
     paths.ensure_data_dir()?;
     paths.ensure_db_file()?;
 
@@ -28,7 +27,7 @@ pub async fn run(name: Option<String>, json: bool) -> Result<(), CliError> {
 
     let relay = RelaySetting::from_env()?;
     let bar = output::spinner("deriving the endpoint ticket");
-    let ticket = derive_ticket(&paths, &identity.secret_key, relay).await;
+    let ticket = derive_ticket(paths, &identity.secret_key, relay).await;
     bar.finish_and_clear();
     let ticket = ticket?;
     db.shutdown().await;

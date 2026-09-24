@@ -1,4 +1,4 @@
-//! The `messages` table and the `read_cursor` that tracks what `ach recv` has
+//! The `messages` table and the `read_cursor` that tracks what `ach msg recv` has
 //! already delivered.
 //!
 //! `seq` is assigned per [`ChannelKey`] by this module, never by the caller, so
@@ -170,7 +170,7 @@ pub fn list_unread(
 /// Lists unread messages across every channel, oldest first, excluding messages
 /// authored by `local`.
 ///
-/// This is what `ach recv` with no channel filter drains: a message counts as
+/// This is what `ach msg recv` with no channel filter drains: a message counts as
 /// unread when its per-channel `seq` is past that channel's read cursor. The
 /// channel is reconstructed from the row, so a DM the caller did not know about
 /// is still accounted for.
@@ -205,7 +205,46 @@ pub fn list_unread_any(conn: &Connection, local: PeerId, limit: u32) -> DbResult
     Ok(messages)
 }
 
-/// The highest Lamport counter across all stored messages, or `0`.
+/// Lists a channel's messages, oldest first, keeping only the newest `limit`.
+///
+/// Unlike [`list_unread`], this includes messages authored by `local` and reads
+/// nothing from the read cursor. Room invites are protocol traffic, so they are
+/// hidden here exactly as they are in [`list_recent`] and [`list_unread`].
+pub fn list_channel(conn: &Connection, channel: &ChannelKey, limit: u32) -> DbResult<Vec<Message>> {
+    let order = match channel {
+        ChannelKey::Dm { .. } => "seq",
+        ChannelKey::Room { .. } => "lamport, sender_id",
+    };
+    let sql = format!(
+        "SELECT {COLUMNS} FROM (
+             SELECT {COLUMNS} FROM messages
+             WHERE {} AND kind <> 'room_invite'
+             ORDER BY {order} DESC LIMIT :limit
+         ) ORDER BY {order} ASC",
+        predicate_sql(channel)
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = match channel {
+        ChannelKey::Dm { local, peer } => stmt.query(named_params! {
+            ":me": local.to_string(),
+            ":peer": peer.to_string(),
+            ":limit": limit,
+        })?,
+        ChannelKey::Room { room_id } => stmt.query(named_params! {
+            ":room": room_id.to_string(),
+            ":limit": limit,
+        })?,
+    };
+
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next()? {
+        messages.push(row_to_message(row)?);
+    }
+    Ok(messages)
+}
+
+/// Lists the newest messages across every channel, oldest first, keeping only
+/// the newest `limit`; room invites are protocol traffic and stay hidden.
 pub fn list_recent(conn: &Connection, limit: u32) -> DbResult<Vec<Message>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM messages
@@ -370,11 +409,18 @@ impl Db {
             .await
     }
 
-    /// The highest Lamport counter across all stored messages.
+    /// Lists a channel's messages, oldest first, keeping only the newest `limit`.
+    pub async fn list_channel(&self, channel: ChannelKey, limit: u32) -> DbResult<Vec<Message>> {
+        self.call(move |conn| list_channel(conn, &channel, limit))
+            .await
+    }
+
+    /// Lists the newest messages across every channel.
     pub async fn list_recent_messages(&self, limit: u32) -> DbResult<Vec<Message>> {
         self.call(move |conn| list_recent(conn, limit)).await
     }
 
+    /// The highest Lamport counter across all stored messages.
     pub async fn max_lamport(&self) -> DbResult<u64> {
         self.call(|conn| max_lamport(conn)).await
     }
@@ -535,6 +581,48 @@ mod tests {
         // A lower value must not move the cursor backwards.
         assert_eq!(db.advance_read_cursor(channel, 1).await.unwrap(), seq_first);
         assert_eq!(db.read_cursor(channel).await.unwrap(), seq_first);
+
+        db.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_channel_keeps_own_messages_and_the_newest_limit() {
+        let tmp = TempDir::new("db-messages-list").unwrap();
+        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+
+        let me = peer();
+        let bob = peer();
+        let channel = ChannelKey::dm(me, bob);
+
+        db.insert_message(&message(bob, Some(me), "one"), channel)
+            .await
+            .unwrap();
+        db.insert_message(&message(me, Some(bob), "two"), channel)
+            .await
+            .unwrap();
+        db.insert_message(&message(bob, Some(me), "three"), channel)
+            .await
+            .unwrap();
+
+        let all = db.list_channel(channel, 10).await.unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["one", "two", "three"],
+            "oldest first, own messages included"
+        );
+
+        let newest = db.list_channel(channel, 2).await.unwrap();
+        assert_eq!(
+            newest.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["two", "three"],
+            "only the newest `limit` are kept"
+        );
+
+        assert_eq!(
+            db.read_cursor(channel).await.unwrap(),
+            0,
+            "listing history never moves the cursor"
+        );
 
         db.shutdown().await;
     }

@@ -129,7 +129,7 @@ impl RelaySetting {
 ///
 /// `bind_addr` restricts the endpoint to a single IPv4 socket; that is what
 /// makes a ticket's direct addresses reproducible across an `ach init` and a
-/// later `ach start`. When absent, the platform defaults are used.
+/// later `ach daemon start`. When absent, the platform defaults are used.
 pub async fn build_endpoint(
     secret: &SecretKey,
     relay: RelaySetting,

@@ -5,12 +5,13 @@ use std::io::{IsTerminal, Read};
 use clap::Subcommand;
 
 use crate::{
-    cli::{CliError, connect, output},
+    cli::{CliError, connect_to, output},
     ipc::{
         Method, RoomCreateParams, RoomInviteParams, RoomInviteResult, RoomJoinParams,
         RoomLeaveResult, RoomListResult, RoomNameParams, RoomResult, RoomSummary,
     },
     model::{PeerAlias, RoomName},
+    paths::Paths,
     room::RoomTicket,
 };
 
@@ -18,18 +19,20 @@ use crate::{
 #[derive(Subcommand, Debug)]
 pub enum RoomCommand {
     /// Create a room and print it.
+    #[command(visible_alias = "c")]
     Create {
         /// The room's name.
         name: String,
     },
     /// List held rooms.
-    #[command(alias = "list")]
-    Ls,
+    #[command(visible_alias = "ls", alias = "l")]
+    List,
     /// Send a signed DM invite to a trusted peer.
     ///
     /// The ticket names the room and the inviter's direct endpoint; the peer
     /// joins by connecting to that endpoint and being added to the room's
     /// membership. It travels in a signed DM to an already-accepted peer.
+    #[command(visible_alias = "i")]
     Invite {
         /// The room to share.
         room: String,
@@ -37,11 +40,13 @@ pub enum RoomCommand {
         alias: String,
     },
     /// Join a room from a ticket.
+    #[command(visible_alias = "j")]
     Join {
         /// The room ticket; omit it to read one from stdin.
         ticket: Option<String>,
     },
     /// Show a room's members and message count.
+    #[command(visible_alias = "s")]
     Show {
         /// The room to show.
         room: String,
@@ -49,6 +54,7 @@ pub enum RoomCommand {
     /// Leave a room.
     ///
     /// This drops local membership; the room lives on for its other members.
+    #[command(visible_alias = "rm")]
     Leave {
         /// The room to leave.
         room: String,
@@ -56,8 +62,8 @@ pub enum RoomCommand {
 }
 
 /// Runs one `ach room` subcommand.
-pub async fn run(command: RoomCommand, json: bool) -> Result<(), CliError> {
-    let mut client = connect().await?;
+pub async fn run(paths: &Paths, command: RoomCommand, json: bool) -> Result<(), CliError> {
+    let mut client = connect_to(paths).await?;
     match command {
         RoomCommand::Create { name } => {
             let name = room_name(&name)?;
@@ -66,7 +72,7 @@ pub async fn run(command: RoomCommand, json: bool) -> Result<(), CliError> {
                 .await?;
             print_room(&result, json)
         }
-        RoomCommand::Ls => {
+        RoomCommand::List => {
             let result: RoomListResult = client.call(Method::RoomList, ()).await?;
             if json {
                 return output::print_json(&result);

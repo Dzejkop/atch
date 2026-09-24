@@ -1,4 +1,4 @@
-//! `ach run` and the hidden `__daemon` — the daemon in the foreground.
+//! `ach daemon run` and the hidden `__daemon` — the daemon in the foreground.
 
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -11,27 +11,27 @@ use crate::{
 };
 
 /// Runs the daemon in the foreground until interrupted.
-pub async fn run(json: bool) -> Result<(), CliError> {
-    run_foreground(json).await
+pub async fn run(paths: &Paths, json: bool) -> Result<(), CliError> {
+    run_foreground(paths, json).await
 }
 
-/// The detached child `ach start` re-execs: same as [`run`], after a `setsid`.
-pub async fn run_daemon(json: bool) -> Result<(), CliError> {
+/// The detached child `ach daemon start` re-execs: same as [`run`], after a
+/// `setsid`.
+pub async fn run_daemon(paths: &Paths, json: bool) -> Result<(), CliError> {
     // Best effort: the child is not a process-group leader, so this normally
     // succeeds and detaches it from the parent's session.
     if let Err(error) = nix::unistd::setsid() {
         eprintln!("warning: could not detach the daemon session: {error}");
     }
-    run_foreground(json).await
+    run_foreground(paths, json).await
 }
 
 /// Starts a daemon and blocks until a signal or a `stop` request ends it.
-pub async fn run_foreground(json: bool) -> Result<(), CliError> {
+pub async fn run_foreground(paths: &Paths, json: bool) -> Result<(), CliError> {
     init_tracing();
-    let paths = Paths::resolve()?;
     let relay = RelaySetting::from_env()?;
     let daemon = Daemon::start(DaemonConfig {
-        paths,
+        paths: paths.clone(),
         relay,
         bind_addr: None,
     })

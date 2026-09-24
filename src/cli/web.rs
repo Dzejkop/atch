@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use crate::{
     cli::CliError,
-    ipc::{Client, Method, PeersResult, RecvResult, RoomListResult},
+    ipc::{Client, HistoryParams, Method, PeersResult, RecvResult, RoomListResult},
     paths::Paths,
 };
 use axum::{
@@ -17,13 +17,12 @@ struct AppState {
     socket: PathBuf,
 }
 
-pub async fn run(bind: SocketAddr) -> Result<(), CliError> {
+pub async fn run(paths: &Paths, bind: SocketAddr) -> Result<(), CliError> {
     if !bind.ip().is_loopback() {
         return Err(CliError::Usage(
             "the web viewer may only bind to a loopback address".into(),
         ));
     }
-    let paths = Paths::resolve()?;
     let mut client = Client::connect(paths.socket_file()).await?;
     let _: serde_json::Value = client.call(Method::Ping, ()).await?;
     let state = AppState {
@@ -53,7 +52,9 @@ async fn load_view(state: &AppState) -> Result<String, CliError> {
     let mut client = Client::connect(&state.socket).await?;
     let peers: PeersResult = client.call(Method::Peers, ()).await?;
     let rooms: RoomListResult = client.call(Method::RoomList, ()).await?;
-    let history: RecvResult = client.call(Method::History, ()).await?;
+    let history: RecvResult = client
+        .call(Method::History, HistoryParams::default())
+        .await?;
 
     let peers = peers
         .peers

@@ -1,17 +1,20 @@
 //! The `ach` command line: one module per command, plus shared output helpers.
 //!
-//! Commands are thin: they resolve [`Paths`], talk to the daemon over the Unix
-//! socket ([`crate::ipc::Client`]) and render the result. Human text and
-//! spinners go to stderr or stdout as documented; `--json` keeps stdout to the
-//! result payload only.
+//! Commands are thin: they take the resolved [`Paths`], talk to the daemon over
+//! the Unix socket ([`crate::ipc::Client`]) and render the result. Human text
+//! and spinners go to stderr or stdout as documented; `--json` keeps stdout to
+//! the result payload only.
 //!
 //! Exit codes: `0` success, `1` error, `2` usage, `3` a bounded wait expired.
 
 pub mod accept;
 pub mod broadcast;
+pub mod daemon;
 pub mod init;
+pub mod list;
+pub mod msg;
 pub mod output;
-pub mod peers;
+pub mod peer;
 pub mod recv;
 pub mod room;
 pub mod run;
@@ -146,12 +149,6 @@ impl From<ClientError> for CliError {
             other => CliError::message(other.to_string()),
         }
     }
-}
-
-/// Connects to the daemon at the resolved socket path.
-pub async fn connect() -> Result<Client, CliError> {
-    let paths = Paths::resolve()?;
-    connect_to(&paths).await
 }
 
 /// Connects to the daemon at `paths`' socket.

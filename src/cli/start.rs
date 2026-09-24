@@ -1,4 +1,4 @@
-//! `ach start` — daemonize (default) or run in the foreground, then report status.
+//! `ach daemon start` — daemonize (default) or run in the foreground, then report status.
 
 use std::{
     process::{Command, Stdio},
@@ -17,21 +17,22 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Starts the daemon. Detached by default; `foreground` runs it in place.
-pub async fn run(foreground: bool, json: bool) -> Result<(), CliError> {
-    let paths = Paths::resolve()?;
+pub async fn run(paths: &Paths, foreground: bool, json: bool) -> Result<(), CliError> {
     if !paths.db_file().exists() {
-        init::run(None, json).await?;
+        init::run(paths, None, json).await?;
     }
     if foreground {
-        return run::run_foreground(json).await;
+        return run::run_foreground(paths, json).await;
     }
-    if daemon::is_running(&paths).await {
+    if daemon::is_running(paths).await {
         return Err(CliError::message("the daemon is already running"));
     }
 
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe)
         .arg("__daemon")
+        .arg("--data-dir")
+        .arg(paths.data_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -39,11 +40,11 @@ pub async fn run(foreground: bool, json: bool) -> Result<(), CliError> {
         .map_err(|error| CliError::message(format!("could not spawn the daemon: {error}")))?;
 
     let bar = output::spinner("starting the daemon");
-    let outcome = wait_for_ready(&paths, &mut child).await;
+    let outcome = wait_for_ready(paths, &mut child).await;
     bar.finish_and_clear();
     cleanup_on_error(&mut child, outcome).await?;
 
-    status::run(json).await
+    status::run(paths, json).await
 }
 
 async fn cleanup_on_error<T>(
@@ -85,7 +86,7 @@ async fn wait_for_ready(paths: &Paths, child: &mut std::process::Child) -> Resul
         match child.try_wait() {
             Ok(Some(status)) => {
                 return Err(CliError::message(format!(
-                    "the daemon exited during startup ({status}); run `ach run` to see why"
+                    "the daemon exited during startup ({status}); run `ach daemon run` to see why"
                 )));
             }
             Ok(None) => {}

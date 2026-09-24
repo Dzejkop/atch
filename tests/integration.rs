@@ -24,10 +24,10 @@ use ach::{
     },
     db::Db,
     ipc::{
-        AcceptParams, AcceptResult, Client, ErrorKind, Frame, IdentityResult, Method, PeersResult,
-        RecvParams, RecvResult, Response, RoomCreateParams, RoomInviteParams, RoomJoinParams,
-        RoomLeaveResult, RoomListResult, RoomNameParams, RoomResult, RoomSummary, SendFileParams,
-        SendParams, SendResult, SubscribeParams,
+        AcceptParams, AcceptResult, Client, ErrorKind, Frame, HistoryParams, IdentityResult,
+        Method, PeersResult, RecvParams, RecvResult, Response, RoomCreateParams, RoomInviteParams,
+        RoomJoinParams, RoomLeaveResult, RoomListResult, RoomNameParams, RoomResult, RoomSummary,
+        SendFileParams, SendParams, SendResult, SubscribeParams,
     },
     model::{Channel, Message, MessageKind, Nonce, PeerAlias, RoomName, Target, Timestamp},
     paths::Paths,
@@ -186,6 +186,32 @@ async fn recv_wait(client: &mut Client, timeout: Duration) -> Vec<Message> {
             }
             Some(Frame::Response(_)) => continue,
         }
+    }
+}
+
+/// Reads history with the given filters, without touching any read cursor.
+async fn history(client: &mut Client, params: HistoryParams) -> Vec<Message> {
+    let result: RecvResult = client.call(Method::History, params).await.expect("history");
+    result.messages
+}
+
+/// Polls [`history`] until the filter matches something, or panics on timeout.
+async fn wait_for_history(
+    client: &mut Client,
+    params: HistoryParams,
+    timeout: Duration,
+) -> Vec<Message> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let messages = history(client, params.clone()).await;
+        if !messages.is_empty() {
+            return messages;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "history never matched within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -690,7 +716,7 @@ async fn the_cli_keeps_a_trailing_json_flag_out_of_the_stored_body() {
     accept(&mut ca, &b_id.ticket, Some("bob")).await;
 
     let output = tokio::process::Command::new(cli_bin())
-        .args(["send", "@bob", "hi", "there", "--json"])
+        .args(["msg", "send", "@bob", "hi", "there", "--json"])
         .env("ACH_DATA_DIR", a.paths.data_dir())
         .output()
         .await
@@ -725,7 +751,7 @@ async fn the_cli_follow_exits_on_a_rejected_filter() {
     let a_daemon = start(&a, loopback()).await;
 
     let mut child = tokio::process::Command::new(cli_bin())
-        .args(["recv", "--follow", "--dm", "nobody"])
+        .args(["msg", "recv", "--follow", "--dm", "nobody"])
         .env("ACH_DATA_DIR", a.paths.data_dir())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -742,6 +768,146 @@ async fn the_cli_follow_exits_on_a_rejected_filter() {
     );
 
     a_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_lists_and_filters_without_consuming() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let sent: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                body: "persisted".into(),
+            },
+        )
+        .await
+        .expect("send");
+
+    let alice = PeerAlias::parse("alice").unwrap();
+    let dm = HistoryParams {
+        dm: Some(alice.clone()),
+        ..HistoryParams::default()
+    };
+    let messages = wait_for_history(&mut cb, dm, Duration::from_secs(10)).await;
+    assert_eq!(messages.len(), 1, "one DM in the channel");
+    assert_eq!(messages[0].id, sent.message_id);
+
+    // Reading history must not move the cursor: the message is still unread.
+    let unread = history(
+        &mut cb,
+        HistoryParams {
+            unread: true,
+            ..HistoryParams::default()
+        },
+    )
+    .await;
+    assert_eq!(unread.len(), 1, "history is non-consuming");
+    assert_eq!(recv_now(&mut cb).await.len(), 1, "recv still drains it");
+
+    // Once drained, `--unread` is empty but the plain history remains.
+    assert!(
+        history(
+            &mut cb,
+            HistoryParams {
+                unread: true,
+                ..HistoryParams::default()
+            },
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(history(&mut cb, HistoryParams::default()).await.len(), 1);
+
+    // A filter that names nobody is an error, not an empty list.
+    let result: Result<RecvResult, _> = cb
+        .call(
+            Method::History,
+            HistoryParams {
+                dm: Some(PeerAlias::parse("nobody").unwrap()),
+                ..HistoryParams::default()
+            },
+        )
+        .await;
+    let error = result.expect_err("an unknown alias must be rejected");
+    assert_eq!(
+        error.as_rpc().expect("an rpc error").kind,
+        ErrorKind::UnknownPeer
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_lists_messages_via_a_data_dir_override() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+
+    let _: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                body: "overridden".into(),
+            },
+        )
+        .await
+        .expect("send");
+    wait_for_history(
+        &mut cb,
+        HistoryParams {
+            dm: Some(PeerAlias::parse("alice").unwrap()),
+            ..HistoryParams::default()
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let dir = b.paths.data_dir().to_string_lossy().into_owned();
+    let output = tokio::process::Command::new(cli_bin())
+        .args(["--data-dir", &dir, "msg", "list", "--json"])
+        .output()
+        .await
+        .expect("run the CLI");
+    assert!(
+        output.status.success(),
+        "the CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    let listed: Vec<Message> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON message line"))
+        .collect();
+    assert!(
+        listed.iter().any(|message| message.body == "overridden"),
+        "`msg list` must show the stored message: {stdout}"
+    );
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------

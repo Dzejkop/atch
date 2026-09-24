@@ -46,11 +46,11 @@ use crate::{
     db::{Db, identity::Identity, messages, outbox},
     ipc::{
         AcceptParams, AcceptResult, BroadcastFileParams, BroadcastParams, BroadcastResult,
-        DaemonState, ErrorKind, Event, EventKind, Frame, IdentityResult, MAX_LINE, Method,
-        PeersResult, RecvParams, RecvResult, Request, Response, RoomCreateParams, RoomInviteParams,
-        RoomInviteResult, RoomJoinParams, RoomLeaveResult, RoomListResult, RoomNameParams,
-        RoomResult, RoomSummary, RpcError, SendFileParams, SendParams, SendResult, StatusResult,
-        SubscribeParams,
+        DaemonState, ErrorKind, Event, EventKind, Frame, HistoryParams, IdentityResult, MAX_LINE,
+        Method, PeersResult, RecvParams, RecvResult, Request, Response, RoomCreateParams,
+        RoomInviteParams, RoomInviteResult, RoomJoinParams, RoomLeaveResult, RoomListResult,
+        RoomNameParams, RoomResult, RoomSummary, RpcError, SendFileParams, SendParams, SendResult,
+        StatusResult, SubscribeParams,
     },
     model::{
         Channel, ChannelKey, Message, MessageId, MessageKind, Nonce, PeerAlias, PeerId, Room,
@@ -243,7 +243,7 @@ async fn dispatch(
         }
         Method::Recv => return recv(state, request, sink, frames).await,
         Method::Subscribe => return subscribe(state, request, sink, frames).await,
-        Method::History => history(state).await,
+        Method::History => history(state, &request).await,
         Method::Other(name) => Err(RpcError::not_implemented(format!(
             "method `{name}` is not implemented by this daemon"
         ))),
@@ -287,12 +287,12 @@ async fn identity(state: &RpcState) -> Result<Value, RpcError> {
     })
 }
 
-async fn history(state: &RpcState) -> Result<Value, RpcError> {
-    let messages = state
-        .db
-        .list_recent_messages(RECV_LIMIT)
-        .await
-        .map_err(internal)?;
+async fn history(state: &RpcState, request: &Request) -> Result<Value, RpcError> {
+    let params: HistoryParams = params(request, "history")?;
+    let local = state.identity.peer_id;
+    let filter = resolve_filter(state, params.room.as_ref(), params.dm.as_ref()).await?;
+    let limit = params.limit.unwrap_or(RECV_LIMIT).min(RECV_LIMIT);
+    let messages = filter.messages(state, local, limit, params.unread).await?;
     to_value(RecvResult { messages })
 }
 
@@ -383,7 +383,7 @@ async fn send_payload(
             if peer.trust != TrustState::Trusted {
                 return Err(RpcError::new(
                     ErrorKind::NotTrusted,
-                    format!("peer `{alias}` has not been accepted; run `ach accept`"),
+                    format!("peer `{alias}` has not been accepted; run `ach peer accept`"),
                 ));
             }
             let message_ids =
@@ -722,24 +722,34 @@ enum Filter {
 }
 
 impl Filter {
-    async fn list_unread(&self, state: &RpcState, local: PeerId) -> Result<Vec<Message>, RpcError> {
-        let messages = match self {
-            Filter::All => state.db.list_unread_any(local, RECV_LIMIT).await,
-            Filter::Dm(peer) => {
-                state
-                    .db
-                    .list_unread(ChannelKey::dm(local, *peer), local, RECV_LIMIT)
-                    .await
-            }
-            Filter::Room(room_id) => {
-                state
-                    .db
-                    .list_unread(ChannelKey::room(*room_id), local, RECV_LIMIT)
-                    .await
-            }
+    /// The messages this filter selects, oldest first, newest `limit` kept.
+    ///
+    /// With `unread_only`, only messages past the channel's read cursor come
+    /// back and messages authored by `local` are dropped; otherwise the full
+    /// history is read and no cursor moves.
+    async fn messages(
+        &self,
+        state: &RpcState,
+        local: PeerId,
+        limit: u32,
+        unread_only: bool,
+    ) -> Result<Vec<Message>, RpcError> {
+        let result = match (self.channel(local), unread_only) {
+            (Some(channel), true) => state.db.list_unread(channel, local, limit).await,
+            (Some(channel), false) => state.db.list_channel(channel, limit).await,
+            (None, true) => state.db.list_unread_any(local, limit).await,
+            (None, false) => state.db.list_recent_messages(limit).await,
+        };
+        result.map_err(internal)
+    }
+
+    /// The concrete channel this filter selects, or `None` for every channel.
+    fn channel(&self, local: PeerId) -> Option<ChannelKey> {
+        match self {
+            Filter::All => None,
+            Filter::Dm(peer) => Some(ChannelKey::dm(local, *peer)),
+            Filter::Room(room_id) => Some(ChannelKey::room(*room_id)),
         }
-        .map_err(internal)?;
-        Ok(messages)
     }
 
     fn accepts(&self, local: PeerId, message: &Message, include_own: bool) -> bool {
@@ -828,7 +838,7 @@ async fn recv(
 
     // Subscribe before reading the backlog so nothing published in between is lost.
     let mut events = state.bus.subscribe();
-    let unread = match filter.list_unread(state, local).await {
+    let unread = match filter.messages(state, local, RECV_LIMIT, true).await {
         Ok(unread) => unread,
         Err(error) => return write_value(sink, &Response::error(id, error)).await,
     };
