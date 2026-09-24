@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(first.id, second.id);
 
         // Re-sealing a draft twice, and re-parsing the wire form, must not change
-        // the id — this is what makes storage and gossip delivery idempotent.
+        // the id — this is what makes storage and log sync idempotent.
         let json = serde_json::to_string(&first).unwrap();
         let reparsed: Envelope = serde_json::from_str(&json).unwrap();
         assert_eq!(reparsed.id, first.id);

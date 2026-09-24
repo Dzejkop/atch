@@ -54,7 +54,7 @@ pub enum Method {
     RoomCreate,
     /// List held rooms.
     RoomList,
-    /// Send a room key to a trusted peer over a DM.
+    /// Send a signed DM invite to a trusted peer.
     RoomInvite,
     /// Install a room from a ticket.
     RoomJoin,
@@ -603,14 +603,14 @@ pub struct RoomCreateParams {
 pub struct RoomInviteParams {
     /// The room to share.
     pub room: RoomName,
-    /// The trusted peer to send the key to.
+    /// The trusted peer to invite.
     pub alias: PeerAlias,
 }
 
 /// Parameters for `room_join`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomJoinParams {
-    /// The room ticket, which carries the room secret.
+    /// The room ticket naming the room and its inviter's endpoint.
     pub ticket: RoomTicket,
 }
 
@@ -621,7 +621,10 @@ pub struct RoomNameParams {
     pub room: RoomName,
 }
 
-/// A redacted view of a room: never carries the key.
+/// A view of a room: identity and counts, never message contents.
+///
+/// Room access is gated by room membership and the inviter's direct endpoint
+/// rather than by a shared key, so there is nothing secret to withhold here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSummary {
     /// The room's opaque id.
@@ -632,14 +635,12 @@ pub struct RoomSummary {
     pub members: u64,
     /// How many log entries it holds.
     pub messages: u64,
-    /// Whether the local node still holds the key.
-    pub has_key: bool,
 }
 
 /// Result of `room_create`, `room_show` and `room_join`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomResult {
-    /// The room, without its secret.
+    /// The room's summary.
     pub room: RoomSummary,
 }
 
@@ -655,7 +656,7 @@ pub struct RoomListResult {
 pub struct RoomInviteResult {
     /// The room that was shared.
     pub room: RoomSummary,
-    /// The peer the key was sent to.
+    /// The peer the invite was sent to.
     pub peer: PeerId,
 }
 

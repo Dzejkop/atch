@@ -323,7 +323,9 @@ fn row_to_message(row: &Row<'_>) -> DbResult<Message> {
             .map(|raw| decode("messages.recipient_id", raw))
             .transpose()?,
         kind: decode("messages.kind", &kind)?,
-        body: body.unwrap_or_default(),
+        body: body.ok_or_else(|| {
+            DbError::Internal("message row has a NULL messages.body value".to_owned())
+        })?,
         blob_hash,
         ts: decode_timestamp("messages.ts", ts)?,
         lamport: u64::try_from(lamport)
@@ -464,6 +466,36 @@ mod tests {
             db.list_unread(channel, me, 10).await.unwrap().len(),
             1,
             "a duplicate must not create a second row"
+        );
+
+        db.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn message_rejects_null_body_from_the_database() {
+        let tmp = TempDir::new("db-messages-null-body").unwrap();
+        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let me = peer();
+        let bob = peer();
+        let msg = message(bob, Some(me), "hello");
+        let message_id = msg.id.to_string();
+
+        db.insert_message(&msg, ChannelKey::dm(me, bob))
+            .await
+            .unwrap();
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE messages SET body = NULL WHERE id = ?1",
+                params![message_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let error = db.message(msg.id).await.unwrap_err();
+        assert!(
+            matches!(error, DbError::Internal(message) if message == "message row has a NULL messages.body value")
         );
 
         db.shutdown().await;

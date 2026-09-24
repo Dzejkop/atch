@@ -1,11 +1,9 @@
 //! The room ticket: everything a peer needs to join a room.
 //!
-//! A [`RoomTicket`] carries the room id, its name, the room secret **and** the
-//! inviter's endpoint address. It is therefore secret material: anyone who sees
-//! its string form can read and write the room's messages. Share it only over an
-//! authenticated channel (`ach room invite` ships it in a signed DM) and never
-//! paste it somewhere public. [`RoomTicket`]'s [`Debug`] output redacts the
-//! secret.
+//! A [`RoomTicket`] carries the room id, its name and the inviter's endpoint
+//! address. It is share-worthy but not secret: anyone who sees its string form
+//! can reach the inviter, so send it over an authenticated channel (`ach room
+//! invite` ships it in a signed DM) rather than pasting it somewhere public.
 //!
 //! The string form is the ecosystem ticket format — the `room` kind prefix
 //! followed by base32 of [`RoomTicket::encode_bytes`], via
@@ -17,36 +15,25 @@ use std::{fmt, str::FromStr};
 use iroh_tickets::{ParseError, Ticket, endpoint::EndpointTicket};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{
-    crypto::RoomSecret,
-    model::{PeerId, RoomId, RoomName},
-};
+use crate::model::{PeerId, RoomId, RoomName};
 
 /// The ticket format version this build writes and accepts.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// A room ticket.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomTicket {
     room_id: RoomId,
     name: RoomName,
-    secret: RoomSecret,
     inviter: EndpointTicket,
 }
 
 impl RoomTicket {
-    /// Builds a ticket for `room_id`/`name` holding `secret`, advertising the
-    /// inviter's endpoint.
-    pub const fn new(
-        room_id: RoomId,
-        name: RoomName,
-        secret: RoomSecret,
-        inviter: EndpointTicket,
-    ) -> Self {
+    /// Builds a ticket for `room_id`/`name`, advertising the inviter's endpoint.
+    pub const fn new(room_id: RoomId, name: RoomName, inviter: EndpointTicket) -> Self {
         Self {
             room_id,
             name,
-            secret,
             inviter,
         }
     }
@@ -59,11 +46,6 @@ impl RoomTicket {
     /// The room's name.
     pub fn name(&self) -> &RoomName {
         &self.name
-    }
-
-    /// The room secret.
-    pub const fn secret(&self) -> RoomSecret {
-        self.secret
     }
 
     /// The inviter's endpoint ticket, which carries a usable direct address.
@@ -83,14 +65,13 @@ impl Ticket for RoomTicket {
     fn encode_bytes(&self) -> Vec<u8> {
         let inviter = Ticket::encode_bytes(&self.inviter);
         let name = self.name.as_str().as_bytes();
-        let mut out = Vec::with_capacity(1 + 32 + 2 + name.len() + 32 + 4 + inviter.len());
+        let mut out = Vec::with_capacity(1 + 32 + 2 + name.len() + 4 + inviter.len());
         out.push(VERSION);
         out.extend_from_slice(self.room_id.as_bytes());
         // `RoomName` caps its length at `u16::MAX` bytes (see
         // `model::MAX_NAME_BYTES`), so this cast cannot truncate.
         out.extend_from_slice(&(name.len() as u16).to_be_bytes());
         out.extend_from_slice(name);
-        out.extend_from_slice(self.secret.as_bytes());
         out.extend_from_slice(&(inviter.len() as u32).to_be_bytes());
         out.extend_from_slice(&inviter);
         out
@@ -111,13 +92,12 @@ impl Ticket for RoomTicket {
             .map_err(|_| ParseError::verification_failed("room name is not UTF-8"))?;
         let name = RoomName::parse(name)
             .map_err(|_| ParseError::verification_failed("invalid room name"))?;
-        let secret = RoomSecret::from_bytes(cursor.array32()?);
         let inviter_len = cursor.u32()? as usize;
         let inviter = EndpointTicket::decode_bytes(cursor.take(inviter_len)?)?;
+        cursor.finish()?;
         Ok(Self {
             room_id,
             name,
-            secret,
             inviter,
         })
     }
@@ -126,17 +106,6 @@ impl Ticket for RoomTicket {
 impl fmt::Display for RoomTicket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&Ticket::encode_string(self))
-    }
-}
-
-impl fmt::Debug for RoomTicket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The secret is redacted: the readable fields are enough to debug with.
-        f.debug_struct("RoomTicket")
-            .field("room_id", &self.room_id)
-            .field("name", &self.name)
-            .field("secret", &"<redacted>")
-            .finish_non_exhaustive()
     }
 }
 
@@ -184,6 +153,16 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    fn finish(self) -> Result<(), ParseError> {
+        if self.offset == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(ParseError::verification_failed(
+                "room ticket has trailing data",
+            ))
+        }
+    }
+
     fn byte(&mut self) -> Result<u8, ParseError> {
         Ok(self.take(1)?[0])
     }
@@ -221,7 +200,6 @@ mod tests {
         RoomTicket::new(
             RoomId::from_bytes([5u8; 32]),
             RoomName::parse("general").unwrap(),
-            RoomSecret::from_bytes([9u8; 32]),
             EndpointTicket::new(addr),
         )
     }
@@ -235,7 +213,6 @@ mod tests {
         let parsed: RoomTicket = text.parse().unwrap();
         assert_eq!(parsed.room_id(), original.room_id());
         assert_eq!(parsed.name(), original.name());
-        assert_eq!(parsed.secret(), original.secret());
         assert_eq!(parsed.inviter_id(), original.inviter_id());
         assert_eq!(parsed, original);
         assert_eq!(parsed.to_string(), text);
@@ -252,7 +229,6 @@ mod tests {
         let original = RoomTicket::new(
             RoomId::from_bytes([7u8; 32]),
             name.clone(),
-            RoomSecret::from_bytes([3u8; 32]),
             EndpointTicket::new(addr),
         );
         let parsed: RoomTicket = original.to_string().parse().unwrap();
@@ -277,11 +253,10 @@ mod tests {
     }
 
     #[test]
-    fn debug_does_not_print_the_secret() {
-        let rendered = format!("{:?}", ticket());
-        assert!(rendered.contains("general"));
-        assert!(!rendered.contains(&crate::model::encode_hex(&[9u8; 32])));
-        assert!(rendered.contains("<redacted>"));
+    fn a_ticket_with_trailing_data_is_rejected() {
+        let mut bytes = Ticket::encode_bytes(&ticket());
+        bytes.push(0);
+        assert!(RoomTicket::decode_bytes(&bytes).is_err());
     }
 
     #[test]

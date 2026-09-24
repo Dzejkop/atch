@@ -38,7 +38,6 @@ use tracing::{debug, warn};
 use crate::{
     attachment::Attachment,
     bus::EventBus,
-    crypto::{RoomSecret, open_message},
     daemon::{
         Shutdown,
         protocol::{Draft, MessageBody},
@@ -73,7 +72,7 @@ pub struct RpcState {
     pub identity: Identity,
     /// The bound endpoint, used to build the advertised ticket.
     pub endpoint: Endpoint,
-    /// The room service: gossip topics, the log sync and room installation.
+    /// The room service: direct log sync and room installation.
     pub rooms: Arc<Rooms>,
     /// When the daemon started.
     pub started: Instant,
@@ -294,9 +293,7 @@ async fn history(state: &RpcState) -> Result<Value, RpcError> {
         .list_recent_messages(RECV_LIMIT)
         .await
         .map_err(internal)?;
-    to_value(RecvResult {
-        messages: open_rooms(state, messages).await,
-    })
+    to_value(RecvResult { messages })
 }
 
 async fn status(state: &RpcState) -> Result<Value, RpcError> {
@@ -326,7 +323,7 @@ async fn accept(state: &RpcState, request: &Request) -> Result<Value, RpcError> 
         .accept_peer(peer_id, params.alias, Some(params.ticket.clone()))
         .await
         .map_err(internal)?;
-    // Make the peer addressable for gossip's id-based bootstrap, offline.
+    // Keep the peer addressable for direct room sync when offline.
     state.rooms.remember_ticket(&params.ticket);
     to_value(AcceptResult { peer })
 }
@@ -457,7 +454,10 @@ async fn lookup_room(state: &RpcState, name: &RoomName) -> Result<Room, RpcError
         })
 }
 
-/// A redacted room view; the secret is never included.
+/// A room view: identity and counts, never message contents.
+///
+/// Access is gated by membership and by the inviter's direct endpoint, so there
+/// is no per-room secret to withhold.
 async fn summarize(state: &RpcState, room: &Room) -> Result<RoomSummary, RpcError> {
     let members = state
         .db
@@ -471,10 +471,13 @@ async fn summarize(state: &RpcState, room: &Room) -> Result<RoomSummary, RpcErro
         name: room.name.clone(),
         members,
         messages: messages.max(0) as u64,
-        has_key: room.secret.is_some(),
     })
 }
 
+/// Creates a room owned by the local node.
+///
+/// A room's confidentiality comes from membership and the inviter's direct
+/// endpoint, not from a shared key, so creating one only needs an id.
 async fn room_create(state: &RpcState, request: &Request) -> Result<Value, RpcError> {
     let params: RoomCreateParams = params(request, "room_create")?;
     if state
@@ -489,13 +492,11 @@ async fn room_create(state: &RpcState, request: &Request) -> Result<Value, RpcEr
             format!("a room named `{}` already exists", params.name),
         ));
     }
-    let secret = RoomSecret::generate().map_err(internal)?;
     let mut id = [0u8; 32];
     getrandom::fill(&mut id).map_err(|error| internal(error.to_string()))?;
     let room = Room {
         id: RoomId::from_bytes(id),
         name: params.name,
-        secret: Some(secret),
         created_at: Timestamp::now(),
     };
     state
@@ -545,16 +546,11 @@ async fn room_invite(state: &RpcState, request: &Request) -> Result<Value, RpcEr
             format!("peer `{}` has not been accepted", params.alias),
         ));
     }
-    let secret = room.secret.ok_or_else(|| {
-        RpcError::new(
-            ErrorKind::InvalidRequest,
-            format!("room `{}` has no key to share", room.name),
-        )
-    })?;
+    // The ticket carries no secret: it names the room and the inviter's direct
+    // endpoint, and the peer joins by being added to the room's membership.
     let ticket = RoomTicket::new(
         room.id,
         room.name.clone(),
-        secret,
         EndpointTicket::new(state.endpoint.addr()),
     );
     state
@@ -575,8 +571,8 @@ async fn room_invite(state: &RpcState, request: &Request) -> Result<Value, RpcEr
 /// Each peer gets its own Lamport counter, assigned and stored in the same
 /// transaction, so `(lamport, sender_id)` stays a total order even under
 /// concurrent sends. Newly stored messages are published on the bus after the
-/// transaction commits when `publish` is set; a room invite carries a secret and
-/// is never published.
+/// transaction commits when `publish` is set; a room invite is delivered only to
+/// its recipient and is never published.
 async fn store_and_queue(
     state: &RpcState,
     peers: Vec<PeerId>,
@@ -643,8 +639,8 @@ async fn store_and_queue(
 
 /// Stores a room invite as a DM and queues it for delivery.
 ///
-/// The ticket carries the room secret, so the message is never published on the
-/// bus (and `list_unread` never returns it), keeping the secret out of `recv`.
+/// The invite is a point-to-point handshake, so it is never published on the bus
+/// (and `list_unread` never returns it); it reaches its recipient only.
 async fn store_invite_dm(
     state: &RpcState,
     peer: PeerId,
@@ -743,7 +739,7 @@ impl Filter {
             }
         }
         .map_err(internal)?;
-        Ok(open_rooms(state, messages).await)
+        Ok(messages)
     }
 
     fn accepts(&self, local: PeerId, message: &Message, include_own: bool) -> bool {
@@ -756,29 +752,6 @@ impl Filter {
             Filter::Room(room_id) => message.channel_key(local) == Some(ChannelKey::room(*room_id)),
         }
     }
-}
-
-/// Replaces each room entry's sealed body with its plaintext for display.
-async fn open_rooms(state: &RpcState, messages: Vec<Message>) -> Vec<Message> {
-    let mut opened = Vec::with_capacity(messages.len());
-    for message in messages {
-        opened.push(open_room(state, message).await);
-    }
-    opened
-}
-
-/// Opens one message if it belongs to a room we hold a key for.
-async fn open_room(state: &RpcState, message: Message) -> Message {
-    let Some(room_id) = message.room_id else {
-        return message;
-    };
-    let Ok(Some(room)) = state.db.room(room_id).await else {
-        return message;
-    };
-    let Some(secret) = room.secret else {
-        return message;
-    };
-    open_message(&secret, &message).unwrap_or(message)
 }
 
 async fn resolve_filter(
@@ -887,7 +860,6 @@ async fn recv(
             received = events.recv() => match received {
                 Ok(event) => {
                     let Some(message) = event_message(&event) else { continue };
-                    let message = open_room(state, message).await;
                     if !filter.accepts(local, &message, false) {
                         continue;
                     }
@@ -949,7 +921,6 @@ async fn subscribe(
             received = events.recv() => match received {
                 Ok(event) => {
                     let Some(message) = event_message(&event) else { continue };
-                    let message = open_room(state, message).await;
                     if !filter.accepts(local, &message, true) {
                         continue;
                     }

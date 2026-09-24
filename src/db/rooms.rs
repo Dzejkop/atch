@@ -1,32 +1,27 @@
 //! The `rooms`, `room_members` and `room_watermarks` tables.
 //!
-//! Rooms exist in the schema from P0; P1 adds the symmetric key, membership and
-//! the per-author Lamport watermarks the log sync uses. The sealed message
-//! bodies themselves live in `messages` (see that module) so that the log never
-//! needed a separate table.
+//! Rooms exist in the schema from P0; P1 adds membership and the per-author
+//! Lamport watermarks the log sync uses. The message bodies themselves live in
+//! `messages` (see that module) so that the log never needed a separate table.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Db, DbError, DbResult, decode, decode_timestamp};
 use crate::{
-    crypto::RoomSecret,
     model::{ChannelKey, Message, PeerId, Room, RoomId, RoomName, Timestamp},
     sync::Watermark,
 };
 
-const ROOM_COLUMNS: &str = "room_id, name, secret, created_at";
+const ROOM_COLUMNS: &str = "room_id, name, created_at";
 
 /// Inserts a room, or fails if its id or name is already taken.
 pub fn insert(conn: &Connection, room: &Room) -> DbResult<()> {
     conn.execute(
-        "INSERT INTO rooms (room_id, name, secret, created_at)
-         VALUES (:room_id, :name, :secret, :created_at)",
+        "INSERT INTO rooms (room_id, name, created_at)
+         VALUES (:room_id, :name, :created_at)",
         params![
             room.id.to_string(),
             room.name.as_str(),
-            room.secret
-                .as_ref()
-                .map(|secret| secret.as_bytes().as_slice()),
             room.created_at.unix_seconds(),
         ],
     )?;
@@ -65,15 +60,6 @@ pub fn list(conn: &Connection) -> DbResult<Vec<Room>> {
         rooms.push(row_to_room(row)?);
     }
     Ok(rooms)
-}
-
-/// Stores the room key, once one exists.
-pub fn set_secret(conn: &Connection, id: RoomId, secret: &RoomSecret) -> DbResult<()> {
-    conn.execute(
-        "UPDATE rooms SET secret = ?2 WHERE room_id = ?1",
-        params![id.to_string(), secret.as_bytes().as_slice()],
-    )?;
-    Ok(())
 }
 
 /// Adds a member, or clears a previous removal.
@@ -126,17 +112,11 @@ pub fn list_members(conn: &Connection, room_id: RoomId) -> DbResult<Vec<PeerId>>
 fn row_to_room(row: &Row<'_>) -> DbResult<Room> {
     let room_id: String = row.get(0)?;
     let name: String = row.get(1)?;
-    let secret: Option<Vec<u8>> = row.get(2)?;
-    let created_at: i64 = row.get(3)?;
+    let created_at: i64 = row.get(2)?;
 
     Ok(Room {
         id: decode("rooms.room_id", &room_id)?,
         name: decode("rooms.name", &name)?,
-        secret: secret
-            .map(|raw| {
-                RoomSecret::try_from_slice(&raw).map_err(|e| DbError::column("rooms.secret", e))
-            })
-            .transpose()?,
         created_at: decode_timestamp("rooms.created_at", created_at)?,
     })
 }
@@ -265,11 +245,6 @@ impl Db {
         self.call(|conn| list(conn)).await
     }
 
-    /// Stores a room key.
-    pub async fn set_room_secret(&self, id: RoomId, secret: RoomSecret) -> DbResult<()> {
-        self.call(move |conn| set_secret(conn, id, &secret)).await
-    }
-
     /// The watermark recorded for one author in a room.
     pub async fn room_watermark(&self, room_id: RoomId, peer_id: PeerId) -> DbResult<Watermark> {
         self.call(move |conn| watermark(conn, room_id, peer_id))
@@ -335,7 +310,6 @@ mod tests {
         let room = Room {
             id: RoomId::from_bytes([1u8; 32]),
             name: name.clone(),
-            secret: None,
             created_at: Timestamp::now(),
         };
         db.insert_room(room.clone()).await.unwrap();

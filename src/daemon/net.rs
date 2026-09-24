@@ -230,7 +230,15 @@ pub async fn wait_online(endpoint: &Endpoint, relay: RelaySetting) {
 // ---------------------------------------------------------------------------
 
 /// Writes one length-delimited frame and closes the send side.
+///
+/// Frames larger than [`MAX_FRAME`] are rejected before writing to the stream.
 pub(crate) async fn write_frame(stream: &mut SendStream, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame exceeds the size limit",
+        ));
+    }
     let len = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds the size limit"))?;
     stream
@@ -525,7 +533,7 @@ impl OutboxWorker {
 // Inbound handler
 // ---------------------------------------------------------------------------
 
-/// Spawns the router that accepts `ach/dm/0`, `ach/log/0` and the gossip ALPN.
+/// Spawns the router that accepts direct messages and room log sync.
 pub fn spawn_router(
     endpoint: Endpoint,
     db: Arc<Db>,
@@ -628,7 +636,7 @@ impl DmHandler {
         if message.kind == MessageKind::RoomInvite {
             // The body is a room ticket; installing the room is idempotent, so a
             // replayed invite is handled the same as a new one. Invites are never
-            // published, so their secret never reaches `recv` or a subscriber.
+            // published, so they do not appear in `recv` or subscriptions.
             self.install_invite(&message.body, remote).await;
         } else if let Some(seq) = inserted {
             let mut stored = message;
@@ -670,7 +678,7 @@ impl DmHandler {
 mod tests {
     use super::*;
     use crate::model::{MessageKind, Nonce};
-    use iroh::SecretKey;
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
 
     fn peer() -> PeerId {
         PeerId::from_public_key(SecretKey::generate().public())
@@ -840,6 +848,85 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "the read must not block on the claimed length"
         );
+    }
+
+    async fn connected_endpoints() -> (Endpoint, Endpoint, Connection, Connection) {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server = build_endpoint(
+            &SecretKey::generate(),
+            RelaySetting::Disabled,
+            Some(bind_addr),
+        )
+        .await
+        .unwrap();
+        server.set_alpns(vec![ALPN.to_vec()]);
+        let client = build_endpoint(
+            &SecretKey::generate(),
+            RelaySetting::Disabled,
+            Some(bind_addr),
+        )
+        .await
+        .unwrap();
+        let server_addr = EndpointAddr::from_parts(
+            server.id(),
+            server.bound_sockets().into_iter().map(TransportAddr::Ip),
+        );
+
+        let (client_connection, server_connection) =
+            tokio::join!(client.connect(server_addr, ALPN), async {
+                server
+                    .accept()
+                    .await
+                    .unwrap()
+                    .await
+                    .map_err(anyhow::Error::from)
+            });
+        (
+            client,
+            server,
+            client_connection.unwrap(),
+            server_connection.unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn writing_a_maximum_size_frame_writes_its_prefix_and_body() {
+        let (client, server, client_connection, server_connection) = connected_endpoints().await;
+        let payload = vec![7u8; MAX_FRAME];
+        let mut send = client_connection.open_uni().await.unwrap();
+        let (written, framed) = tokio::join!(write_frame(&mut send, &payload), async {
+            let mut receive = server_connection.accept_uni().await.unwrap();
+            receive.read_to_end(MAX_FRAME + 4).await.unwrap()
+        });
+        written.unwrap();
+        assert_eq!(&framed[..4], &(MAX_FRAME as u32).to_be_bytes());
+        assert_eq!(&framed[4..], payload);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn writing_a_frame_over_the_limit_writes_nothing() {
+        let (client, server, client_connection, server_connection) = connected_endpoints().await;
+        let payload = vec![7u8; MAX_FRAME + 1];
+        let mut send = client_connection.open_uni().await.unwrap();
+
+        let error = write_frame(&mut send, &payload).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        send.finish().unwrap();
+
+        let mut receive = server_connection.accept_uni().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), receive.read_to_end(MAX_FRAME))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        client.close().await;
+        server.close().await;
     }
 
     #[tokio::test]

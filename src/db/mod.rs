@@ -61,7 +61,6 @@ CREATE TABLE peers (
 CREATE TABLE rooms (
     room_id    TEXT PRIMARY KEY,
     name       TEXT NOT NULL UNIQUE,
-    secret     BLOB,
     created_at INTEGER NOT NULL
 );
 

@@ -1,43 +1,20 @@
-//! Room messaging: `iroh-gossip` for latency and a per-room log for durability.
+//! Room messaging over authenticated, member-gated log sync.
 //!
-//! Three pieces live here:
-//!
-//! * [`GossipGuard`] and [`SyncHandler`] are the `ProtocolHandler`s registered on
-//!   the [`Router`] under the gossip ALPN and [`crate::sync::ALPN`]. Both gate on
-//!   the trusted-peers set first.
-//! * [`Rooms`] owns the [`Gossip`] instance, one topic subscriber per held room,
-//!   and the address lookup that lets gossip bootstrap offline.
-//! * The sync dialer and responder implement §7.3's anti-entropy pull.
-//!
-//! A room entry is an [`Envelope`] on [`Channel::Room`] whose body is the
-//! hex-encoded sealed payload; the log row is that ciphertext, and plaintext is
-//! produced only at the bus/RPC edge by [`crate::crypto::room::open_message`].
-//!
-//! # What the trust gate buys
-//!
-//! Rejecting an untrusted `remote_id` keeps strangers out of a topic's neighbor
-//! set, but gossip relays for its neighbors and enforces no access control, so a
-//! member can leak the ciphertext to anyone. The ciphertext — never this gate —
-//! is the confidentiality boundary.
+//! [`SyncHandler`] serves room logs only to trusted current members. [`Rooms`]
+//! maintains the address lookup and periodically syncs held rooms with members.
+//! Room entries are signed [`Envelope`]s on [`Channel::Room`] with plaintext bodies.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
-use futures::StreamExt;
 use iroh::{
     Endpoint, SecretKey,
     address_lookup::memory::MemoryLookup,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, RouterBuilder},
-};
-use iroh_gossip::{
-    Gossip,
-    api::{Event as GossipEvent, GossipReceiver, GossipSender},
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::task::JoinHandle;
@@ -45,7 +22,6 @@ use tracing::{debug, warn};
 
 use crate::{
     bus::EventBus,
-    crypto::RoomSecret,
     daemon::{
         Shutdown,
         net::{MAX_FRAME, envelope_from_message, read_frame},
@@ -93,24 +69,15 @@ pub struct Rooms {
     db: Arc<Db>,
     bus: Arc<EventBus<Event>>,
     endpoint: Endpoint,
-    gossip: Gossip,
     lookup: MemoryLookup,
     local: PeerId,
     secret: SecretKey,
     shutdown: Shutdown,
-    active: Mutex<HashMap<RoomId, ActiveRoom>>,
     sync_task: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// A room whose gossip topic is joined.
-struct ActiveRoom {
-    sender: GossipSender,
-    task: JoinHandle<()>,
-}
-
 impl Rooms {
-    /// Builds the service: adds the peer address lookup to the endpoint and
-    /// spawns the gossip actor.
+    /// Builds the service and adds the peer address lookup to the endpoint.
     pub fn new(
         db: Arc<Db>,
         bus: Arc<EventBus<Event>>,
@@ -122,26 +89,16 @@ impl Rooms {
         if let Ok(services) = endpoint.address_lookup() {
             services.add(lookup.clone());
         }
-        let gossip = Gossip::builder().spawn(endpoint.clone());
         Arc::new(Self {
             db,
             bus,
             endpoint,
-            gossip,
             lookup,
             local: PeerId::from_public_key(secret.public()),
             secret,
             shutdown,
-            active: Mutex::new(HashMap::new()),
             sync_task: Mutex::new(None),
         })
-    }
-
-    /// The gossip guard to register under the gossip ALPN.
-    pub fn gossip_guard(self: &Arc<Self>) -> GossipGuard {
-        GossipGuard {
-            rooms: self.clone(),
-        }
     }
 
     /// The log-sync handler to register under [`crate::sync::ALPN`].
@@ -153,32 +110,19 @@ impl Rooms {
 
     /// Registers the services on the router builder.
     pub fn register(self: &Arc<Self>, router: RouterBuilder) -> RouterBuilder {
-        router
-            .accept(sync::ALPN, self.sync_handler())
-            .accept(iroh_gossip::ALPN, self.gossip_guard())
+        router.accept(sync::ALPN, self.sync_handler())
     }
 
-    /// Starts a topic subscriber for every held room and the periodic sync timer.
-    ///
-    /// A room the local node has left (`left_at` set) is skipped: leaving gives
-    /// no forward secrecy, but this node stops reading and syncing it.
+    /// Starts the periodic sync timer and refreshes the address lookup.
     pub async fn start_all(self: &Arc<Self>) -> Result<()> {
         self.refresh_lookup().await;
-        for room in self.db.rooms().await.context("listing rooms")? {
-            if room.secret.is_none() || !self.is_member(room.id, self.local).await {
-                continue;
-            }
-            if let Err(error) = self.start_room(room.clone()).await {
-                warn!(room = %room.name, error = %format!("{error:#}"), "could not join a room topic");
-            }
-        }
         let rooms = self.clone();
         let handle = tokio::spawn(async move { rooms.sync_loop().await });
         *self.sync_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
     }
 
-    /// Stops every topic, the gossip actor and the sync timer.
+    /// Stops the sync timer.
     pub async fn shutdown(&self) {
         if let Some(handle) = self
             .sync_task
@@ -187,17 +131,6 @@ impl Rooms {
             .take()
         {
             handle.abort();
-        }
-        let active: Vec<ActiveRoom> = {
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.drain().map(|(_, room)| room).collect()
-        };
-        for room in active {
-            room.task.abort();
-            let _ = room.task.await;
-        }
-        if let Err(error) = self.gossip.shutdown().await {
-            warn!(error = %error, "the gossip actor did not shut down cleanly");
         }
     }
 
@@ -210,7 +143,7 @@ impl Rooms {
     // Rooms and membership
     // -----------------------------------------------------------------------
 
-    /// Stores a room and starts its topic, adding the local node and `members`.
+    /// Stores a room and adds the local node and `members`.
     ///
     /// Every database write shares one transaction, and a member's `peers` row
     /// is created before its `room_members` row (which references it), so a join
@@ -236,8 +169,6 @@ impl Rooms {
             .transaction(move |conn| {
                 if room_db::get_by_id(conn, room_id)?.is_none() {
                     room_db::insert(conn, &stored_room)?;
-                } else if let Some(secret) = stored_room.secret {
-                    room_db::set_secret(conn, room_id, &secret)?;
                 }
                 // `room_members` references `peers`, so the local node needs a
                 // row of its own even though it is not a trusted remote.
@@ -262,7 +193,6 @@ impl Rooms {
             self.lookup
                 .add_endpoint_info(ticket.endpoint_addr().clone());
         }
-        self.start_room(room).await?;
         // A join is a natural point to pull whatever the log holds for us.
         let rooms = self.clone();
         tokio::spawn(async move { rooms.sync_room(room_id).await });
@@ -275,9 +205,9 @@ impl Rooms {
             .add_endpoint_info(ticket.endpoint_addr().clone());
     }
 
-    /// Records a newly invited member and nudges the topic to connect to it.
+    /// Records a newly invited member and starts syncing with room members.
     pub async fn invite(
-        &self,
+        self: &Arc<Self>,
         room_id: RoomId,
         peer: PeerId,
         ticket: Option<&EndpointTicket>,
@@ -294,7 +224,8 @@ impl Rooms {
             self.lookup
                 .add_endpoint_info(ticket.endpoint_addr().clone());
         }
-        self.wake(room_id).await;
+        let rooms = self.clone();
+        tokio::spawn(async move { rooms.sync_room(room_id).await });
         Ok(())
     }
 
@@ -306,7 +237,6 @@ impl Rooms {
         let room = Room {
             id: ticket.room_id(),
             name: ticket.name().clone(),
-            secret: Some(ticket.secret()),
             created_at: Timestamp::now(),
         };
         if let Some(existing) = self
@@ -323,16 +253,9 @@ impl Rooms {
             .room(room.id)
             .await
             .context("checking the room id")?
+            && existing.name != room.name
         {
-            if existing.name != room.name {
-                bail!("room {} already exists with a different name", room.id);
-            }
-            if existing
-                .secret
-                .is_some_and(|secret| secret != ticket.secret())
-            {
-                bail!("room {} already exists with a different key", room.id);
-            }
+            bail!("room {} already exists with a different name", room.id);
         }
         // The ticket names the inviter; the authenticated `from` is added too in
         // case the two ever diverge.
@@ -347,25 +270,13 @@ impl Rooms {
         Ok(())
     }
 
-    /// Removes the local node from a room's membership and stops its topic.
-    ///
-    /// The key is deliberately not rotated: leaving gives no forward secrecy
-    /// until MLS lands in P2.
+    /// Removes the local node from a room's membership, stopping future sync.
     pub async fn leave(&self, room_id: RoomId) -> Result<bool> {
         let left = self
             .db
             .remove_room_member(room_id, self.local, Timestamp::now())
             .await
             .context("marking ourselves as left")?;
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&room_id);
-        if let Some(room) = active {
-            room.task.abort();
-            let _ = room.task.await;
-        }
         Ok(left)
     }
 
@@ -416,33 +327,28 @@ impl Rooms {
     // Sending
     // -----------------------------------------------------------------------
 
-    /// Seals, signs, stores and gossips one room message.
+    /// Signs and stores one plaintext room message, then starts direct sync.
     ///
-    /// Returns the content-addressed id and the members it was queued for.
+    /// Returns the content-addressed id and the trusted members it can sync to.
     pub async fn send_room(
-        &self,
+        self: &Arc<Self>,
         room: &Room,
         kind: MessageKind,
         body: &str,
         blob_hash: Option<String>,
     ) -> Result<(MessageId, Vec<PeerId>)> {
-        let secret = room
-            .secret
-            .context("this room has no key yet; ask a member to invite you")?;
         let room_id = room.id;
         let local = self.local;
+        if !self.is_member(room_id, local).await {
+            bail!("we have left {room_id}; refusing to send to its members");
+        }
         let key = self.secret.clone();
-        let plaintext = body.to_owned();
-        let event_body = plaintext.clone();
-        let event_blob_hash = blob_hash.clone();
+        let body = body.to_owned();
 
-        let (message, envelope_bytes) = self
+        let message = self
             .db
             .transaction(move |conn| {
                 let lamport = messages::next_room_lamport(conn, room_id, local)?;
-                let sealed = secret
-                    .seal_body(room_id, local, lamport, &plaintext)
-                    .map_err(|error| crate::db::DbError::Internal(error.to_string()))?;
                 let nonce = Nonce::generate()
                     .map_err(|error| crate::db::DbError::Internal(error.to_string()))?;
                 let envelope = Draft::new(
@@ -451,7 +357,7 @@ impl Rooms {
                     Channel::Room { room_id },
                     MessageBody {
                         kind,
-                        body: sealed,
+                        body,
                         blob_hash,
                     },
                     lamport,
@@ -464,151 +370,23 @@ impl Rooms {
                 room_db::note_entry(conn, room_id, local, lamport)?;
                 let mut stored = message;
                 stored.seq = seq.unwrap_or(0);
-                let bytes = serde_json::to_vec(&envelope)
-                    .map_err(|error| crate::db::DbError::Internal(error.to_string()))?;
-                Ok((stored, bytes))
+                Ok(stored)
             })
             .await
             .context("storing the room message")?;
 
-        // The local plaintext is known, so publish it directly rather than reopening.
-        let mut event_message = message.clone();
-        event_message.body = event_body;
-        event_message.blob_hash = event_blob_hash;
-        if let Ok(event) = Event::message(&event_message) {
+        if let Ok(event) = Event::message(&message) {
             self.bus.publish(event);
         }
-        if let Some(sender) = self.sender_for(room_id) {
-            let content = Bytes::from(envelope_bytes);
-            if let Err(error) = sender.broadcast(content).await {
-                debug!(room = %room.name, error = %error, "gossip broadcast failed");
-            }
-        }
         let delivered_to = self.peers(room_id).await.unwrap_or_default();
-        Ok((message.id, delivered_to))
-    }
-
-    // -----------------------------------------------------------------------
-    // Gossip topic management
-    // -----------------------------------------------------------------------
-
-    /// Joins the room's gossip topic, or nudges it toward newly known members.
-    async fn start_room(self: &Arc<Self>, room: Room) -> Result<()> {
-        let Some(secret) = room.secret else {
-            return Ok(());
-        };
-        if self.sender_for(room.id).is_some() {
-            self.wake(room.id).await;
-            return Ok(());
-        }
-        let bootstrap = self.bootstrap_peers(room.id).await;
-        let topic = self
-            .gossip
-            .subscribe(secret.topic_id(), bootstrap)
-            .await
-            .context("subscribing to the room topic")?;
-        let (sender, receiver) = topic.split();
         let rooms = self.clone();
-        let room_id = room.id;
-        let task = tokio::spawn(async move { rooms.run_room(room_id, secret, receiver).await });
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(room.id, ActiveRoom { sender, task });
-        Ok(())
-    }
-
-    /// Asks a room's topic to connect to any members it is not yet a neighbor of.
-    async fn wake(&self, room_id: RoomId) {
-        let sender = self.sender_for(room_id);
-        let Some(sender) = sender else { return };
-        let bootstrap = self.bootstrap_peers(room_id).await;
-        if !bootstrap.is_empty()
-            && let Err(error) = sender.join_peers(bootstrap).await
-        {
-            debug!(error = %error, "joining gossip peers failed");
-        }
-    }
-
-    fn sender_for(&self, room_id: RoomId) -> Option<GossipSender> {
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&room_id)
-            .map(|room| room.sender.clone())
-    }
-
-    async fn bootstrap_peers(&self, room_id: RoomId) -> Vec<iroh::PublicKey> {
-        self.peers(room_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(PeerId::as_public_key)
-            .collect()
-    }
-
-    /// The gossip event loop for one room.
-    async fn run_room(
-        self: Arc<Self>,
-        room_id: RoomId,
-        secret: RoomSecret,
-        mut receiver: GossipReceiver,
-    ) {
-        loop {
-            let event = tokio::select! {
-                _ = self.shutdown.wait() => break,
-                event = receiver.next() => event,
-            };
-            match event {
-                Some(Ok(GossipEvent::NeighborUp(id))) => {
-                    let peer = PeerId::from_public_key(id);
-                    let rooms = self.clone();
-                    tokio::spawn(async move { rooms.sync_peer(room_id, peer).await });
-                }
-                Some(Ok(GossipEvent::Received(message))) => {
-                    if let Err(error) = self.ingest_gossip(room_id, &secret, &message.content).await
-                    {
-                        debug!(room = %room_id, error = %format!("{error:#}"), "rejected a gossip message");
-                    }
-                }
-                Some(Ok(GossipEvent::Lagged)) => {
-                    warn!(room = %room_id, "gossip lagged; pulling the log");
-                    let rooms = self.clone();
-                    tokio::spawn(async move { rooms.sync_room(room_id).await });
-                }
-                Some(Ok(GossipEvent::NeighborDown(_))) => {}
-                Some(Err(error)) => {
-                    debug!(room = %room_id, error = %error, "gossip stream ended");
-                    break;
-                }
-                None => break,
-            }
-        }
-    }
-
-    /// Decrypts, verifies, stores and publishes one gossip message.
-    async fn ingest_gossip(
-        &self,
-        room_id: RoomId,
-        secret: &RoomSecret,
-        content: &[u8],
-    ) -> Result<()> {
-        let envelope: Envelope =
-            serde_json::from_slice(content).context("decoding a gossip envelope")?;
-        if envelope.from == self.local {
-            // Our own broadcast echoed back by a relay.
-            return Ok(());
-        }
-        self.authenticate_entry(room_id, &envelope).await?;
-        self.store_entry(secret, &envelope.to_message()).await
+        tokio::spawn(async move { rooms.sync_room(room_id).await });
+        Ok((message.id, delivered_to))
     }
 
     /// Verifies an entry's signed envelope and that its author is a member.
     ///
-    /// The room key is symmetric, so a member could otherwise seal a body under
-    /// another author's `(room_id, sender_id, lamport)` associated data and have
-    /// it accepted. Every ingress path — gossip and both directions of sync —
-    /// calls this before storing.
+    /// Both directions of sync call this before storing.
     async fn authenticate_entry(&self, room_id: RoomId, envelope: &Envelope) -> Result<()> {
         envelope.verify().context("the room entry did not verify")?;
         if envelope.channel != (Channel::Room { room_id }) {
@@ -620,16 +398,11 @@ impl Rooms {
         Ok(())
     }
 
-    /// Stores a verified room entry if its plaintext opens, then publishes it.
-    async fn store_entry(&self, secret: &RoomSecret, message: &Message) -> Result<()> {
-        let plaintext = crate::crypto::room::open_message(secret, message)
-            .context("could not decrypt a room entry")?;
-        if plaintext.kind == MessageKind::File {
-            crate::attachment::Attachment::validate(
-                &plaintext.body,
-                plaintext.blob_hash.as_deref(),
-            )
-            .context("validating the attachment")?;
+    /// Stores a verified room entry after validating attachments, then publishes it.
+    async fn store_entry(&self, message: &Message) -> Result<()> {
+        if message.kind == MessageKind::File {
+            crate::attachment::Attachment::validate(&message.body, message.blob_hash.as_deref())
+                .context("validating the attachment")?;
         }
         let seq = self
             .db
@@ -637,7 +410,7 @@ impl Rooms {
             .await
             .context("storing a room entry")?;
         if let Some(seq) = seq {
-            let mut stored = plaintext;
+            let mut stored = message.clone();
             stored.seq = seq;
             if let Ok(event) = Event::message(&stored) {
                 self.bus.publish(event);
@@ -694,6 +467,12 @@ impl Rooms {
 
     /// Syncs one room with one peer, retrying a bounded number of times.
     pub async fn sync_peer(&self, room_id: RoomId, peer: PeerId) {
+        if !self.is_member(room_id, self.local).await
+            || !self.is_member(room_id, peer).await
+            || !self.is_trusted(peer).await
+        {
+            return;
+        }
         let ticket = match self.db.peer(peer).await {
             Ok(Some(stored)) => stored.ticket,
             Ok(None) => None,
@@ -727,6 +506,12 @@ impl Rooms {
         peer: PeerId,
         ticket: &EndpointTicket,
     ) -> Result<()> {
+        if !self.is_member(room_id, self.local).await
+            || !self.is_member(room_id, peer).await
+            || !self.is_trusted(peer).await
+        {
+            bail!("sync peer is no longer a trusted current member of {room_id}");
+        }
         let connection = self
             .endpoint
             .connect(ticket.clone(), sync::ALPN)
@@ -756,13 +541,12 @@ impl Rooms {
             other => bail!("unexpected sync reply: {other:?}"),
         };
 
-        let secret = self.room_secret(room_id).await?;
         // Sequential, not concurrent: we stream our entries and only then read
         // the responder's, and the responder does the mirror image. That way
         // each side has read every frame before either drops the connection, so
         // a chunk cannot be discarded by an early close.
         self.stream_entries(room_id, peer_vector, send).await?;
-        self.receive_entries(room_id, &secret, recv).await?;
+        self.receive_entries(room_id, recv).await?;
         Ok(())
     }
 
@@ -782,7 +566,6 @@ impl Rooms {
         if !self.is_member(room_id, self.local).await {
             bail!("we have left {room_id}; refusing to serve its log");
         }
-        let secret = self.room_secret(room_id).await?;
         let vector = self.room_vector(room_id).await?;
         write_json_frame(
             &mut send,
@@ -797,7 +580,7 @@ impl Rooms {
         // Mirror of the dialer: read its entries fully first, then send ours,
         // then wait for it to close so it has read every frame before we drop
         // the connection. The dialer does not wait in return, so no deadlock.
-        self.receive_entries(room_id, &secret, recv).await?;
+        self.receive_entries(room_id, recv).await?;
         self.stream_entries(room_id, peer_vector, send).await?;
         let _ = connection.closed().await;
         Ok(())
@@ -846,7 +629,6 @@ impl Rooms {
     async fn receive_entries(
         &self,
         room_id: RoomId,
-        secret: &RoomSecret,
         mut recv: iroh::endpoint::RecvStream,
     ) -> Result<()> {
         let mut stored = 0usize;
@@ -861,9 +643,8 @@ impl Rooms {
                         if stored >= SYNC_MAX_ENTRIES || bytes >= SYNC_MAX_BYTES {
                             bail!("a sync exchange exceeded the accepted entry or byte budget");
                         }
-                        // A synced entry is authenticated exactly like a gossip
-                        // one: the signature must verify against the claimed
-                        // author and that author must be a current member.
+                        // The signature must verify against the claimed author,
+                        // who must be a current member.
                         let envelope = envelope_from_message(&entry)
                             .context("rebuilding a synced entry's envelope")?;
                         self.authenticate_entry(room_id, &envelope)
@@ -871,7 +652,7 @@ impl Rooms {
                             .context("authenticating a synced entry")?;
                         bytes += entry.body.len();
                         stored += 1;
-                        self.store_entry(secret, &entry)
+                        self.store_entry(&entry)
                             .await
                             .context("storing a synced entry")?;
                     }
@@ -894,16 +675,6 @@ impl Rooms {
             vector.set(peer, watermark);
         }
         Ok(vector)
-    }
-
-    async fn room_secret(&self, room_id: RoomId) -> Result<RoomSecret> {
-        self.db
-            .room(room_id)
-            .await
-            .context("reading the room")?
-            .context("no such room")?
-            .secret
-            .context("this room has no key")
     }
 }
 
@@ -939,26 +710,6 @@ impl std::fmt::Debug for Rooms {
         f.debug_struct("Rooms")
             .field("local", &self.local)
             .finish_non_exhaustive()
-    }
-}
-
-/// The gossip handler wrapper: rejects untrusted peers before delegating.
-///
-/// This is a nuisance filter only — gossip relays for its neighbors and has no
-/// access control, so the ciphertext, not this check, keeps non-members out.
-#[derive(Debug)]
-pub struct GossipGuard {
-    rooms: Arc<Rooms>,
-}
-
-impl ProtocolHandler for GossipGuard {
-    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let remote = PeerId::from_public_key(connection.remote_id());
-        if !self.rooms.is_trusted(remote).await {
-            debug!(peer = %remote, "refusing a gossip connection from an untrusted peer");
-            return Ok(());
-        }
-        ProtocolHandler::accept(&self.rooms.gossip, connection).await
     }
 }
 

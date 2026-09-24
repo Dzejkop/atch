@@ -25,10 +25,11 @@ pub enum RoomCommand {
     /// List held rooms.
     #[command(alias = "list")]
     Ls,
-    /// Send the room key to a trusted peer over a DM.
+    /// Send a signed DM invite to a trusted peer.
     ///
-    /// The room ticket embeds the room secret: anyone who sees it can read the
-    /// room. It travels in a signed DM to an already-accepted peer.
+    /// The ticket names the room and the inviter's direct endpoint; the peer
+    /// joins by connecting to that endpoint and being added to the room's
+    /// membership. It travels in a signed DM to an already-accepted peer.
     Invite {
         /// The room to share.
         room: String,
@@ -37,7 +38,7 @@ pub enum RoomCommand {
     },
     /// Join a room from a ticket.
     Join {
-        /// The room ticket; omit it to read the secret from stdin.
+        /// The room ticket; omit it to read one from stdin.
         ticket: Option<String>,
     },
     /// Show a room's members and message count.
@@ -47,7 +48,7 @@ pub enum RoomCommand {
     },
     /// Leave a room.
     ///
-    /// The key is not rotated, so this gives no forward secrecy until MLS lands.
+    /// This drops local membership; the room lives on for its other members.
     Leave {
         /// The room to leave.
         room: String,
@@ -148,11 +149,10 @@ fn print_room(result: &RoomResult, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// One human line for a room. Never includes the secret.
+/// One human line for a room.
 fn summary_line(room: &RoomSummary) -> String {
-    let key = if room.has_key { "" } else { ", no key" };
     format!(
-        "#{}  {} member(s), {} message(s){key}",
+        "#{}  {} member(s), {} message(s)",
         room.name, room.members, room.messages
     )
 }

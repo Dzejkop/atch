@@ -15,7 +15,6 @@ use std::{
 
 use ach::{
     attachment::Attachment,
-    crypto::RoomSecret,
     daemon::{
         Daemon, DaemonConfig,
         net::{RelaySetting, deliver},
@@ -749,16 +748,6 @@ async fn the_cli_follow_exits_on_a_rejected_filter() {
 // Rooms
 // ---------------------------------------------------------------------------
 
-/// Lowercase hex, for asserting a secret never appears in rendered output.
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 async fn create_room(client: &mut Client, name: &str) -> RoomSummary {
     let result: RoomResult = client
         .call(
@@ -867,7 +856,7 @@ async fn recv_room_until(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_room_message_reaches_both_members_over_gossip() {
+async fn a_room_message_reaches_both_members_over_direct_sync() {
     let a = make_node("a").await;
     let b = make_node("b").await;
     let a_daemon = start(&a, loopback()).await;
@@ -882,18 +871,12 @@ async fn a_room_message_reaches_both_members_over_gossip() {
 
     let room = create_room(&mut ca, "general").await;
     assert_eq!(room.members, 1, "the creator is the only member so far");
-    assert!(room.has_key);
-    assert!(
-        !serde_json::to_string(&room).unwrap().contains("secret"),
-        "a room summary must never carry the key"
-    );
 
     invite(&mut ca, "general", "bob").await;
 
-    // The key travels over the DM and the invitee installs the room itself.
+    // The invite arrives over DM and installs the room on the invitee.
     let b_room = wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
     assert_eq!(b_room.id, room.id, "both sides agree on the room");
-    assert!(b_room.has_key, "the invite must deliver the room key");
 
     let sent: SendResult = ca
         .call(
@@ -915,14 +898,14 @@ async fn a_room_message_reaches_both_members_over_gossip() {
     );
     assert_eq!(received[0].sender_id, a_id.peer_id);
 
-    // The same entry replayed into the store is a no-op: gossip and pull-sync
-    // both deliver it, so the log must dedupe by content-addressed id.
+    // Replaying an entry from direct sync must not duplicate the stored log.
     let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
     let entries = b_db
         .room_entries_above(room.id, a_id.peer_id, 0)
         .await
         .expect("entries");
     assert_eq!(entries.len(), 1, "delivered once, stored once");
+    assert_eq!(entries[0].body, "hello room", "the log stores plaintext");
     assert!(
         b_db.store_room_entry(&entries[0])
             .await
@@ -954,7 +937,7 @@ async fn an_offline_member_catches_up_over_the_log() {
     invite(&mut ca, "general", "bob").await;
     wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
 
-    // B goes away entirely: no gossip, no sync.
+    // B goes away entirely: no direct sync.
     let b_port = loopback_port(&b_id.ticket);
     b_daemon.shutdown().await;
 
@@ -1072,57 +1055,55 @@ async fn a_non_member_cannot_read_the_room() {
         }
     }
 
-    // And without the key the ciphertext is unreadable.
-    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
-    let secret = a_db
-        .room(room.id)
-        .await
-        .expect("room")
-        .expect("stored")
-        .secret
-        .expect("a key");
-    let entries = a_db
-        .room_entries_above(room.id, a_id.peer_id, 0)
-        .await
-        .expect("entries");
-    assert_eq!(entries.len(), 1);
-    assert!(
-        ach::crypto::open_message(&RoomSecret::from_bytes([0u8; 32]), &entries[0]).is_err(),
-        "a wrong key must not open the entry"
-    );
-    let opened = ach::crypto::open_message(&secret, &entries[0]).expect("the real key opens");
-    assert_eq!(opened.body, "members only");
-    a_db.shutdown().await;
-
+    // Plaintext entries are protected by membership checks on the sync path,
+    // not by a shared decryption key.
     a_daemon.shutdown().await;
     b_daemon.shutdown().await;
     c_daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_room_show_and_list_never_leak_the_key() {
+async fn room_show_and_list_only_expose_local_rooms() {
     let a = make_node("a").await;
+    let b = make_node("b").await;
     let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
     let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
 
     let room = create_room(&mut ca, "general").await;
+    let listed = room_list(&mut ca).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, room.id);
+    let shown: RoomResult = ca
+        .call(
+            Method::RoomShow,
+            RoomNameParams {
+                room: room.name.clone(),
+            },
+        )
+        .await
+        .expect("show a local room");
+    assert_eq!(shown.room.id, room.id);
+    assert_eq!(shown.room.name, room.name);
 
-    let listed: RoomListResult = ca.call(Method::RoomList, ()).await.expect("list");
-    assert_eq!(listed.rooms.len(), 1);
-    assert_eq!(listed.rooms[0].id, room.id);
-
-    let secret_hex = {
-        let db = Db::open(a.paths.db_file()).await.expect("open the db");
-        let secret = db.room(room.id).await.unwrap().unwrap().secret.unwrap();
-        hex(secret.as_bytes())
-    };
-    let shown = serde_json::to_string(&listed).unwrap();
     assert!(
-        !shown.contains(&secret_hex),
-        "the room key must not appear in RPC output"
+        room_list(&mut cb).await.is_empty(),
+        "other nodes do not list this room"
     );
+    let error = cb
+        .call::<_, RoomResult>(
+            Method::RoomShow,
+            RoomNameParams {
+                room: room.name.clone(),
+            },
+        )
+        .await
+        .expect_err("other nodes cannot show this room");
+    assert_eq!(error.as_rpc().unwrap().kind, ErrorKind::NotFound);
 
     a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1266,7 +1247,7 @@ async fn collect_sync_entries(recv: &mut iroh::endpoint::RecvStream) -> Vec<Mess
 // ---------------------------------------------------------------------------
 
 /// Finding 1: a member cannot forge an entry attributed to another author on
-/// the sync path, even though the room key is symmetric.
+/// the sync path, even though room entries are plaintext.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
     let a = make_node("a").await;
@@ -1285,23 +1266,17 @@ async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
     invite(&mut ca, "general", "bob").await;
     wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
 
-    // B holds the (symmetric) room key and seals a body under A's
-    // `(room, sender, lamport)` associated data, but signs with B's own key
-    // while claiming A as the author.
+    // B signs a plaintext entry with its own key while claiming A as author.
     let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-    let secret = b_db.room(room.id).await.unwrap().unwrap().secret.unwrap();
     let b_secret = b_db.identity().await.unwrap().unwrap().secret_key;
     let lamport = 999u64;
-    let body = secret
-        .seal_body(room.id, a_id.peer_id, lamport, "forged")
-        .unwrap();
     let forged = Draft::new(
         a_id.peer_id,
         a_id.peer_id,
         Channel::Room { room_id: room.id },
         MessageBody {
             kind: MessageKind::Text,
-            body,
+            body: "forged".into(),
             blob_hash: None,
         },
         lamport,
@@ -1410,8 +1385,8 @@ async fn a_file_dm_round_trip_preserves_binary_data() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_room_reinvite_cannot_replace_an_existing_key() {
-    let node = make_node("room-key").await;
+async fn a_room_reinvite_cannot_rename_an_existing_room() {
+    let node = make_node("room-name").await;
     let daemon = start(&node, loopback()).await;
     let mut c = client(&node).await;
     let room = create_room(&mut c, "general").await;
@@ -1419,20 +1394,15 @@ async fn a_room_reinvite_cannot_replace_an_existing_key() {
     let original = db.room(room.id).await.unwrap().unwrap();
     let attacker = iroh::SecretKey::generate();
     let inviter = EndpointTicket::new(iroh::EndpointAddr::new(attacker.public()));
-    let ticket = RoomTicket::new(
-        room.id,
-        RoomName::parse("general").unwrap(),
-        RoomSecret::generate().unwrap(),
-        inviter,
-    );
+    let ticket = RoomTicket::new(room.id, RoomName::parse("renamed").unwrap(), inviter);
 
     let error = c
         .call::<_, RoomResult>(Method::RoomJoin, RoomJoinParams { ticket })
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("different key"));
+    assert!(error.to_string().contains("different name"));
     let stored = db.room(room.id).await.unwrap().unwrap();
-    assert_eq!(stored.secret, original.secret);
+    assert_eq!(stored.name, original.name);
 
     db.shutdown().await;
     daemon.shutdown().await;
@@ -1454,17 +1424,13 @@ async fn room_join_does_not_require_the_inviter_to_be_accepted() {
 
     let room = create_room(&mut ca, "general").await;
 
-    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
-    let secret = a_db.room(room.id).await.unwrap().unwrap().secret.unwrap();
-    a_db.shutdown().await;
-    let ticket = RoomTicket::new(room.id, room.name.clone(), secret, a_id.ticket.clone());
+    let ticket = RoomTicket::new(room.id, room.name.clone(), a_id.ticket.clone());
 
     let joined: RoomResult = cb
         .call(Method::RoomJoin, RoomJoinParams { ticket })
         .await
         .expect("a join must not require the inviter to be accepted");
     assert_eq!(joined.room.id, room.id);
-    assert!(joined.room.has_key, "the ticket delivers the room key");
     assert!(
         joined.room.members >= 2,
         "the inviter must be recorded as a member"
@@ -1525,10 +1491,19 @@ async fn leaving_a_room_stops_serving_and_syncing_it() {
         .await
         .expect("leave");
     assert!(left.left);
-
-    // Dropping the topic subscriber unsubscribes asynchronously, so give the
-    // gossip actor a moment to settle before A publishes to the room.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rejected = cb
+        .call::<_, SendResult>(
+            Method::Send,
+            SendParams {
+                target: Target::Room(RoomName::parse("general").unwrap()),
+                body: "from a departed member".into(),
+            },
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "a departed member cannot send to the room"
+    );
 
     let _: SendResult = ca
         .call(
@@ -1612,8 +1587,8 @@ async fn a_large_log_suffix_is_chunked_and_still_catches_up() {
     let b_port = loopback_port(&b_id.ticket);
     b_daemon.shutdown().await;
 
-    // Three ~400 KiB bodies: the sealed, hex-encoded entries total more than the
-    // frame budget, so the responder must split them across frames.
+    // Three large plaintext bodies exceed the sync frame budget together,
+    // so the responder must split them across frames.
     let mut expected = Vec::new();
     for index in 0..3 {
         let body = format!("{index}:{}", "x".repeat(400_000));
@@ -1669,7 +1644,6 @@ async fn a_sync_flood_is_capped() {
     wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
 
     let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-    let secret = b_db.room(room.id).await.unwrap().unwrap().secret.unwrap();
     let b_secret = b_db.identity().await.unwrap().unwrap().secret_key;
     b_db.shutdown().await;
 
@@ -1677,16 +1651,13 @@ async fn a_sync_flood_is_capped() {
     let total = SYNC_MAX_ENTRIES + 200;
     let entries: Vec<Message> = (1..=total as u64)
         .map(|lamport| {
-            let body = secret
-                .seal_body(room.id, b_id.peer_id, lamport, "flood")
-                .unwrap();
             Draft::new(
                 b_id.peer_id,
                 b_id.peer_id,
                 Channel::Room { room_id: room.id },
                 MessageBody {
                     kind: MessageKind::Text,
-                    body,
+                    body: "flood".into(),
                     blob_hash: None,
                 },
                 lamport,

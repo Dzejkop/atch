@@ -16,8 +16,6 @@ use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::crypto::RoomSecret;
-
 // ---------------------------------------------------------------------------
 // Identifiers
 // ---------------------------------------------------------------------------
@@ -315,10 +313,10 @@ pub enum MessageKind {
     Text,
     /// A named binary attachment encoded in the message body.
     File,
-    /// A room key handed to a peer over an authenticated DM.
+    /// A room invite handed to a peer over an authenticated DM.
     ///
-    /// The body is a [`crate::room::RoomTicket`] string, which carries the room
-    /// secret; it never reaches `ach recv` (see `db::messages`).
+    /// The body is a [`crate::room::RoomTicket`] string; it never reaches
+    /// `ach recv` (see `db::messages`).
     RoomInvite,
 }
 
@@ -723,16 +721,14 @@ pub struct Peer {
 
 /// A room.
 ///
-/// Not `Serialize`: it holds the room secret, and the RPC surface exposes only a
-/// redacted summary (see `ipc::RoomSummary`).
+/// Not `Serialize`: the RPC surface exposes only a redacted summary (see
+/// `ipc::RoomSummary`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Room {
     /// The room's opaque identifier.
     pub id: RoomId,
     /// The human-facing, locally unique name.
     pub name: RoomName,
-    /// The room key; `None` until an invite carries one.
-    pub secret: Option<RoomSecret>,
     /// When the room was created locally.
     pub created_at: Timestamp,
 }
@@ -814,23 +810,6 @@ fn hex_val(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, IdError> {
-    if !s.len().is_multiple_of(2) {
-        return Err(IdError::Length {
-            expected: s.len() + 1,
-            found: s.len(),
-        });
-    }
-    let raw = s.as_bytes();
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for i in (0..raw.len()).step_by(2) {
-        let hi = hex_val(raw[i]).ok_or(IdError::Hex(char::from(raw[i])))?;
-        let lo = hex_val(raw[i + 1]).ok_or(IdError::Hex(char::from(raw[i + 1])))?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
 }
 
 fn decode_hex_exact(s: &str, bytes: usize) -> Result<Vec<u8>, IdError> {
