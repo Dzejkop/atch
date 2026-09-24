@@ -5,7 +5,9 @@
 //! * **Inbound** — [`DmHandler`] accepts a connection, gates it on the trusted
 //!   set, then binds each envelope's authorship to the authenticated peer with
 //!   [`Envelope::verify_from`]. Accepted messages are stored idempotently and
-//!   published on the bus before the ack is written.
+//!   published on the bus before the ack is written. An untrusted peer may only
+//!   deliver an accept handshake ([`MessageKind::PeerAccept`]), which trusts it
+//!   and records its ticket so the relationship is mutual.
 //! * **Outbound** — [`spawn_outbox`] drains the outbox, dials each peer by its
 //!   stored ticket, waits for the ack and either marks the message delivered or
 //!   reschedules it with bounded exponential backoff.
@@ -575,7 +577,10 @@ impl ProtocolHandler for DmHandler {
         // `incoming_filter` cannot see the peer id, so the trust gate lives here.
         let remote = PeerId::from_public_key(connection.remote_id());
         if !self.is_trusted(remote).await {
-            debug!(peer = %remote, "refusing a connection from an untrusted peer");
+            // An untrusted peer gets exactly one frame, and only an accept
+            // handshake is honoured. That is the greeting an accepting peer
+            // sends us so the trust becomes mutual; anything else is dropped.
+            self.accept_handshake(&connection, remote).await;
             return Ok(());
         }
         let _ = self.db.set_peer_last_seen(remote, Timestamp::now()).await;
@@ -589,7 +594,7 @@ impl ProtocolHandler for DmHandler {
                 }
                 accepted = connection.accept_bi() => {
                     let Ok((_send, mut recv)) = accepted else { break };
-                    match self.ingest(&mut recv, remote).await {
+                    match self.ingest(&mut recv, remote, true).await {
                         Ok(id) => self.ack(&connection, id).await,
                         Err(error) => {
                             warn!(peer = %remote, error = %format!("{error:#}"), "rejected an inbound envelope");
@@ -603,6 +608,30 @@ impl ProtocolHandler for DmHandler {
 }
 
 impl DmHandler {
+    /// Reads one frame from an untrusted peer and trusts it if it is a valid
+    /// accept handshake.
+    ///
+    /// Runs outside the main loop and never stores a user message: an untrusted
+    /// peer can only ever deliver its own [`MessageKind::PeerAccept`].
+    async fn accept_handshake(&self, connection: &Connection, remote: PeerId) {
+        let Ok(Ok((_send, mut recv))) =
+            tokio::time::timeout(FRAME_READ_TIMEOUT, connection.accept_bi()).await
+        else {
+            return;
+        };
+        match self.ingest(&mut recv, remote, false).await {
+            Ok(id) => {
+                self.ack(connection, id).await;
+                // Hold the connection until the caller closes it, so the ack is
+                // not discarded by an immediate close on our side.
+                let _ = connection.closed().await;
+            }
+            Err(error) => {
+                debug!(peer = %remote, error = %format!("{error:#}"), "dropped an untrusted peer's frame");
+            }
+        }
+    }
+
     async fn is_trusted(&self, peer: PeerId) -> bool {
         match self.db.is_trusted(peer).await {
             Ok(trusted) => trusted,
@@ -614,7 +643,15 @@ impl DmHandler {
     }
 
     /// Verifies and stores one envelope, returning its id for the ack.
-    async fn ingest(&self, recv: &mut RecvStream, remote: PeerId) -> Result<MessageId> {
+    ///
+    /// With `trusted` false the only kind that may pass is a
+    /// [`MessageKind::PeerAccept`] handshake, which trusts the sender.
+    async fn ingest(
+        &self,
+        recv: &mut RecvStream,
+        remote: PeerId,
+        trusted: bool,
+    ) -> Result<MessageId> {
         let bytes = read_frame(recv)
             .await
             .context("reading the envelope frame")?;
@@ -623,9 +660,19 @@ impl DmHandler {
             .verify_from(remote)
             .context("the envelope did not verify")?;
         let message = message_for_local(&envelope, self.local)?;
-        if message.kind == MessageKind::File {
-            crate::attachment::Attachment::validate(&message.body, message.blob_hash.as_deref())
+        if !trusted && message.kind != MessageKind::PeerAccept {
+            bail!("refusing a message from an untrusted peer");
+        }
+        match message.kind {
+            MessageKind::File => {
+                crate::attachment::Attachment::validate(
+                    &message.body,
+                    message.blob_hash.as_deref(),
+                )
                 .context("validating the attachment")?;
+            }
+            MessageKind::PeerAccept => self.trust_handshake(&message.body, remote).await?,
+            MessageKind::Text | MessageKind::RoomInvite => {}
         }
         let channel = ChannelKey::dm(self.local, remote);
         let inserted = self
@@ -633,19 +680,44 @@ impl DmHandler {
             .insert_message(&message, channel)
             .await
             .context("storing the message")?;
-        if message.kind == MessageKind::RoomInvite {
+        match message.kind {
             // The body is a room ticket; installing the room is idempotent, so a
-            // replayed invite is handled the same as a new one. Invites are never
-            // published, so they do not appear in `recv` or subscriptions.
-            self.install_invite(&message.body, remote).await;
-        } else if let Some(seq) = inserted {
-            let mut stored = message;
-            stored.seq = seq;
-            if let Ok(event) = Event::message(&stored) {
-                self.bus.publish(event);
+            // replayed invite is handled the same as a new one. Invites and
+            // handshakes are never published, so they do not appear in `recv` or
+            // subscriptions.
+            MessageKind::RoomInvite => self.install_invite(&message.body, remote).await,
+            MessageKind::PeerAccept => {}
+            MessageKind::Text | MessageKind::File => {
+                if let Some(seq) = inserted {
+                    let mut stored = message;
+                    stored.seq = seq;
+                    if let Ok(event) = Event::message(&stored) {
+                        self.bus.publish(event);
+                    }
+                }
             }
         }
         Ok(envelope.id)
+    }
+
+    /// Trusts the sender of an accept handshake and records their ticket.
+    ///
+    /// The handshake carries the sender's own endpoint ticket, so accepting a
+    /// peer both grants them a way to dial us and proves the ticket belongs to
+    /// the authenticated sender.
+    async fn trust_handshake(&self, body: &str, from: PeerId) -> Result<()> {
+        let ticket: EndpointTicket = body
+            .parse()
+            .context("an accept handshake did not carry an endpoint ticket")?;
+        if PeerId::from_public_key(ticket.endpoint_addr().id) != from {
+            bail!("an accept handshake carried a ticket for a different peer");
+        }
+        self.db
+            .accept_peer(from, None, Some(ticket.clone()))
+            .await
+            .context("trusting the accepting peer")?;
+        self.rooms.remember_ticket(&ticket);
+        Ok(())
     }
 
     /// Parses a room invite and installs the room, logging rather than failing

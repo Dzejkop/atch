@@ -318,14 +318,23 @@ pub enum MessageKind {
     /// The body is a [`crate::room::RoomTicket`] string; it never reaches
     /// `ach msg recv` (see `db::messages`).
     RoomInvite,
+    /// An accept handshake handed to a peer over an authenticated DM.
+    ///
+    /// The body is the sender's own [`EndpointTicket`]; receiving it trusts the
+    /// sender and records their ticket, so accepting a peer makes the trust
+    /// mutual and messaging works both ways. Like a room invite it is a
+    /// point-to-point control message and never reaches `ach msg recv` (see
+    /// `db::messages`).
+    PeerAccept,
 }
 
 impl MessageKind {
     /// Every known kind, for exhaustive tests and iteration.
-    pub const ALL: [MessageKind; 3] = [
+    pub const ALL: [MessageKind; 4] = [
         MessageKind::Text,
         MessageKind::File,
         MessageKind::RoomInvite,
+        MessageKind::PeerAccept,
     ];
 
     /// The wire/database spelling of this kind.
@@ -334,6 +343,7 @@ impl MessageKind {
             MessageKind::Text => "text",
             MessageKind::File => "file",
             MessageKind::RoomInvite => "room_invite",
+            MessageKind::PeerAccept => "peer_accept",
         }
     }
 
@@ -343,6 +353,7 @@ impl MessageKind {
             "text" => Ok(MessageKind::Text),
             "file" => Ok(MessageKind::File),
             "room_invite" => Ok(MessageKind::RoomInvite),
+            "peer_accept" => Ok(MessageKind::PeerAccept),
             other => Err(UnknownMessageKind(other.to_owned())),
         }
     }

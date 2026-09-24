@@ -347,6 +347,70 @@ async fn an_untrusted_peers_envelope_is_rejected() {
     b_daemon.shutdown().await;
 }
 
+/// Accepting a peer is one action: the accepting side greets the peer with its
+/// own ticket, so trust becomes mutual and messages flow both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepting_a_peer_lets_us_send_to_it() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let a_id = identity(&mut ca).await;
+    let b_id = identity(&mut cb).await;
+
+    // Only A accepts B; B never runs `peer accept`.
+    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+
+    // A can send to B regardless: the accept handshake reaches B first.
+    let sent: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                body: "hello".into(),
+            },
+        )
+        .await
+        .expect("send");
+    assert_eq!(sent.delivered_to, vec![b_id.peer_id]);
+
+    let received = recv_wait(&mut cb, Duration::from_secs(10)).await;
+    assert_eq!(received.len(), 1, "exactly one delivery");
+    assert_eq!(received[0].body, "hello");
+    assert_eq!(received[0].sender_id, a_id.peer_id);
+
+    // The handshake makes the trust mutual: B now knows and trusts A.
+    let b_peers: PeersResult = cb.call(Method::Peers, ()).await.expect("peers");
+    assert!(
+        b_peers.peers.iter().any(|peer| peer.id == a_id.peer_id),
+        "the accept handshake must add us to the peer's trusted set"
+    );
+
+    // So B can send back to A as well.
+    let back: SendResult = cb
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Ticket(Box::new(a_id.ticket.clone())),
+                body: "hi back".into(),
+            },
+        )
+        .await
+        .expect("send back");
+    assert_eq!(back.delivered_to, vec![a_id.peer_id]);
+
+    let received = recv_wait(&mut ca, Duration::from_secs(10)).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].body, "hi back");
+    assert_eq!(received[0].sender_id, b_id.peer_id);
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_outbox_entry_survives_the_peer_being_down() {
     let a = make_node("a").await;
@@ -693,10 +757,20 @@ async fn concurrent_identical_sends_are_distinct_messages() {
     );
 
     // Every send must be both stored and queued; a dropped insert would leave a
-    // queued-outbox row missing here.
+    // queued-outbox row missing here. The accept handshake A sent to B is queued
+    // too, so assert on the sends rather than the exact row count.
     let db = Db::open(a.paths.db_file()).await.expect("open A's db");
     let pending = db.pending_outbox(u32::MAX).await.expect("pending outbox");
-    assert_eq!(pending.len(), SENDS, "every send must be stored and queued");
+    assert!(
+        pending.len() >= SENDS,
+        "every send must be stored and queued"
+    );
+    for id in &ids {
+        assert!(
+            pending.iter().any(|entry| entry.message_id == *id),
+            "send {id} was not queued"
+        );
+    }
     db.shutdown().await;
 
     a_daemon.shutdown().await;

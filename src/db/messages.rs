@@ -140,7 +140,7 @@ pub fn list_unread(
     };
     let sql = format!(
         "SELECT {COLUMNS} FROM messages
-         WHERE {} AND seq > :cursor AND sender_id <> :me AND kind <> 'room_invite'
+         WHERE {} AND seq > :cursor AND sender_id <> :me AND kind NOT IN ('room_invite', 'peer_accept')
          ORDER BY {order} LIMIT :limit",
         predicate_sql(channel)
     );
@@ -185,7 +185,7 @@ pub fn list_unread_any(conn: &Connection, local: PeerId, limit: u32) -> DbResult
                         ELSE 'dm:' || :me || ':' || sender_id
                     END AS channel
              FROM messages
-             WHERE sender_id <> :me AND kind <> 'room_invite'
+             WHERE sender_id <> :me AND kind NOT IN ('room_invite', 'peer_accept')
          )
          SELECT {COLUMNS} FROM unread
          WHERE seq > COALESCE(
@@ -218,7 +218,7 @@ pub fn list_channel(conn: &Connection, channel: &ChannelKey, limit: u32) -> DbRe
     let sql = format!(
         "SELECT {COLUMNS} FROM (
              SELECT {COLUMNS} FROM messages
-             WHERE {} AND kind <> 'room_invite'
+             WHERE {} AND kind NOT IN ('room_invite', 'peer_accept')
              ORDER BY {order} DESC LIMIT :limit
          ) ORDER BY {order} ASC",
         predicate_sql(channel)
@@ -248,7 +248,7 @@ pub fn list_channel(conn: &Connection, channel: &ChannelKey, limit: u32) -> DbRe
 pub fn list_recent(conn: &Connection, limit: u32) -> DbResult<Vec<Message>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM messages
-         WHERE kind <> 'room_invite'
+         WHERE kind NOT IN ('room_invite', 'peer_accept')
          ORDER BY rowid DESC LIMIT ?1"
     );
     let mut stmt = conn.prepare_cached(&sql)?;

@@ -76,7 +76,7 @@ ach start [--detach]             # start daemon (default: detach), waits for rea
 ach stop                         # stop daemon
 ach run                          # daemon in the foreground (debugging)
 ach status                       # identity, ticket, peer count, daemon state
-ach accept <ticket> [<alias>]    # trust a peer, assign alias
+ach accept <ticket> [<alias>]    # trust a peer, assign alias; greets it back with our ticket (mutual)
 ach peers                        # list trusted peers
 ach send <target> <text...>      # target: #room | room | @alias | <ticket>
 ach broadcast <text...>          # DM to every trusted peer

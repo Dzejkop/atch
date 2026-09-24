@@ -63,7 +63,9 @@ pub fn message_line(message: &Message) -> String {
                 )
             })
             .unwrap_or_else(|_| "[invalid file attachment]".to_owned()),
-        MessageKind::Text | MessageKind::RoomInvite => message.body.clone(),
+        MessageKind::Text | MessageKind::RoomInvite | MessageKind::PeerAccept => {
+            message.body.clone()
+        }
     };
     format!(
         "[{}] {}: {}",

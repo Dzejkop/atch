@@ -325,6 +325,11 @@ async fn accept(state: &RpcState, request: &Request) -> Result<Value, RpcError> 
         .map_err(internal)?;
     // Keep the peer addressable for direct room sync when offline.
     state.rooms.remember_ticket(&params.ticket);
+    // Greet the peer with our own ticket so the trust becomes mutual: it trusts
+    // us and learns how to dial back, not just receive from us. Delivery goes
+    // through the outbox, so an offline peer still gets it on a later attempt.
+    let local_ticket = EndpointTicket::new(state.endpoint.addr());
+    store_accept_dm(state, peer_id, &local_ticket).await?;
     to_value(AcceptResult { peer })
 }
 
@@ -650,6 +655,28 @@ async fn store_invite_dm(
         state,
         vec![peer],
         MessageKind::RoomInvite,
+        ticket.to_string(),
+        None,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Stores an accept handshake as a DM and queues it for delivery.
+///
+/// The body is our own endpoint ticket, so the recipient can trust us and dial
+/// back. Like a room invite it is a point-to-point control message and is never
+/// published on the bus.
+async fn store_accept_dm(
+    state: &RpcState,
+    peer: PeerId,
+    ticket: &EndpointTicket,
+) -> Result<(), RpcError> {
+    store_and_queue(
+        state,
+        vec![peer],
+        MessageKind::PeerAccept,
         ticket.to_string(),
         None,
         false,
