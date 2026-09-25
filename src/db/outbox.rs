@@ -237,7 +237,7 @@ mod tests {
     #[tokio::test]
     async fn claim_and_ack_lifecycle() {
         let tmp = TempDir::new("db-outbox").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
         let (bob, message_id) = seed(&db).await;
 
         let now = Timestamp::now();
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn the_outbox_foreign_key_requires_an_existing_message() {
         let tmp = TempDir::new("db-outbox-fk").unwrap();
-        let mut conn = Connection::open(tmp.join("ach.db")).unwrap();
+        let mut conn = Connection::open(tmp.join("atch.db")).unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         super::super::migrations()
             .to_latest(&mut conn)

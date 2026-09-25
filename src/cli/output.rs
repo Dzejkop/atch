@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::{
     attachment::Attachment,
     cli::CliError,
-    model::{Message, MessageKind, Peer},
+    model::{Message, MessageKind, Peer, PeerFormat},
 };
 
 /// Starts a spinner that draws to stderr (indicatif's default target).
@@ -37,21 +37,21 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
 }
 
 /// A one-line human rendering of a peer.
-pub fn peer_line(peer: &Peer) -> String {
-    let alias = peer
-        .alias
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "(no alias)".to_owned());
+///
+/// `peers` is the set the peer is shown alongside, used to shorten ids uniquely.
+pub fn peer_line(peer: &Peer, peers: &[Peer], format: PeerFormat) -> String {
     let seen = peer
         .last_seen_at
         .map(|ts| ts.to_rfc3339())
         .unwrap_or_else(|| "never".to_owned());
-    format!("{}  {}  last seen {}", peer.id, alias, seen)
+    format!("{}  last seen {}", peer.label(peers, format), seen)
 }
 
 /// A one-line human rendering of a message.
-pub fn message_line(message: &Message) -> String {
+///
+/// The sender is labelled the same way peers are (`peers` + `format`), falling
+/// back to the full id when the sender is not a known peer.
+pub fn message_line(message: &Message, peers: &[Peer], format: PeerFormat) -> String {
     let body = match message.kind {
         MessageKind::File => serde_json::from_str::<Attachment>(&message.body)
             .map(|attachment| {
@@ -67,10 +67,10 @@ pub fn message_line(message: &Message) -> String {
             message.body.clone()
         }
     };
-    format!(
-        "[{}] {}: {}",
-        message.ts.to_rfc3339(),
-        message.sender_id,
-        body
-    )
+    let sender = peers
+        .iter()
+        .find(|peer| peer.id == message.sender_id)
+        .map(|peer| peer.label(peers, format))
+        .unwrap_or_else(|| message.sender_id.to_string());
+    format!("[{}] {}: {}", message.ts.to_rfc3339(), sender, body)
 }

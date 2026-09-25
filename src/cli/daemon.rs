@@ -1,4 +1,4 @@
-//! `ach daemon` — start, stop and run the daemon.
+//! `atch daemon` — start, stop and run the daemon.
 
 use clap::Subcommand;
 
@@ -7,7 +7,7 @@ use crate::{
     paths::Paths,
 };
 
-/// The `ach daemon` subcommands.
+/// The `atch daemon` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommand {
     /// Provision an identity if needed, then start the daemon in the background.
@@ -28,7 +28,7 @@ pub enum DaemonCommand {
     Run,
 }
 
-/// Runs one `ach daemon` subcommand.
+/// Runs one `atch daemon` subcommand.
 pub async fn run(paths: &Paths, command: DaemonCommand, json: bool) -> Result<(), CliError> {
     match command {
         DaemonCommand::Start { foreground, .. } => cli::start::run(paths, foreground, json).await,

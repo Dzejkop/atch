@@ -11,7 +11,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::model::{Message, MessageId, Peer, PeerAlias, PeerId, RoomId, RoomName, Target};
+use crate::invite::InviteTicket;
+use crate::model::{
+    Message, MessageId, Peer, PeerAlias, PeerId, PeerRef, RoomId, RoomName, Target, Timestamp,
+};
 use crate::room::RoomTicket;
 
 /// Correlates a [`Response`] with the [`Request`] that produced it.
@@ -32,8 +35,10 @@ pub enum Method {
     Identity,
     /// Return identity, ticket, peer count and daemon state.
     Status,
-    /// Trust a peer by ticket and assign an alias.
+    /// Redeem an invite ticket, trusting the inviter.
     Accept,
+    /// Mint an invite ticket a peer can redeem to connect.
+    PeerInvite,
     /// Send to a single target.
     Send,
     /// Send a binary attachment to a single target.
@@ -50,6 +55,8 @@ pub enum Method {
     History,
     /// List trusted peers.
     Peers,
+    /// Rename a peer by alias or id.
+    PeerRename,
     /// Create a room and print its summary.
     RoomCreate,
     /// List held rooms.
@@ -72,10 +79,11 @@ pub enum Method {
 
 impl Method {
     /// Every method this build knows, for exhaustive tests and dispatch tables.
-    pub const ALL: [Method; 19] = [
+    pub const ALL: [Method; 21] = [
         Method::Identity,
         Method::Status,
         Method::Accept,
+        Method::PeerInvite,
         Method::Send,
         Method::SendFile,
         Method::Broadcast,
@@ -84,6 +92,7 @@ impl Method {
         Method::Subscribe,
         Method::History,
         Method::Peers,
+        Method::PeerRename,
         Method::RoomCreate,
         Method::RoomList,
         Method::RoomInvite,
@@ -100,6 +109,7 @@ impl Method {
             Method::Identity => "identity",
             Method::Status => "status",
             Method::Accept => "accept",
+            Method::PeerInvite => "peer_invite",
             Method::Send => "send",
             Method::SendFile => "send_file",
             Method::Broadcast => "broadcast",
@@ -108,6 +118,7 @@ impl Method {
             Method::Subscribe => "subscribe",
             Method::History => "history",
             Method::Peers => "peers",
+            Method::PeerRename => "peer_rename",
             Method::RoomCreate => "room_create",
             Method::RoomList => "room_list",
             Method::RoomInvite => "room_invite",
@@ -126,6 +137,7 @@ impl Method {
             "identity" => Method::Identity,
             "status" => Method::Status,
             "accept" => Method::Accept,
+            "peer_invite" => Method::PeerInvite,
             "send" => Method::Send,
             "send_file" => Method::SendFile,
             "broadcast" => Method::Broadcast,
@@ -134,6 +146,7 @@ impl Method {
             "subscribe" => Method::Subscribe,
             "history" => Method::History,
             "peers" => Method::Peers,
+            "peer_rename" => Method::PeerRename,
             "room_create" => Method::RoomCreate,
             "room_list" => Method::RoomList,
             "room_invite" => Method::RoomInvite,
@@ -481,7 +494,7 @@ impl<'de> Deserialize<'de> for EventKind {
 
 /// A pushed event: `{"event":"message","data":{…}}`.
 ///
-/// This is what `ach msg recv --follow`, the TUI and the web front end subscribe to.
+/// This is what `atch msg recv --follow`, the TUI and the web front end subscribe to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// The event kind.
@@ -561,12 +574,26 @@ pub struct BroadcastFileParams {
 }
 
 /// Parameters for `accept`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptParams {
-    /// The peer's endpoint ticket.
-    pub ticket: EndpointTicket,
-    /// The alias to assign.
-    pub alias: Option<PeerAlias>,
+    /// The invite ticket naming the inviter and carrying the invite token.
+    pub ticket: InviteTicket,
+}
+
+/// Parameters for `peer_invite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInviteParams {
+    /// How long the invite stays valid, in milliseconds.
+    pub ttl_ms: u64,
+}
+
+/// Parameters for `peer_rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRenameParams {
+    /// The peer to rename: `@alias` or a unique endpoint-id prefix.
+    pub peer: PeerRef,
+    /// The new alias to assign.
+    pub alias: PeerAlias,
 }
 
 /// Parameters for `recv`.
@@ -700,11 +727,27 @@ pub struct AcceptResult {
     pub peer: Peer,
 }
 
+/// Result of `peer_invite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInviteResult {
+    /// The ticket to hand to the peer being invited.
+    pub ticket: InviteTicket,
+    /// When the invite stops authorizing joins.
+    pub expires_at: Timestamp,
+}
+
 /// Result of `peers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeersResult {
     /// The trusted peers.
     pub peers: Vec<Peer>,
+}
+
+/// Result of `peer_rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRenameResult {
+    /// The peer with its new alias.
+    pub peer: Peer,
 }
 
 /// Result of `identity`.
@@ -1030,6 +1073,7 @@ mod tests {
                 Method::Identity
                 | Method::Status
                 | Method::Accept
+                | Method::PeerInvite
                 | Method::Send
                 | Method::SendFile
                 | Method::Broadcast
@@ -1038,6 +1082,7 @@ mod tests {
                 | Method::Subscribe
                 | Method::History
                 | Method::Peers
+                | Method::PeerRename
                 | Method::RoomCreate
                 | Method::RoomList
                 | Method::RoomInvite

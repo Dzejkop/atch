@@ -1,4 +1,4 @@
-//! `ach room` — create, list, invite, join, show and leave rooms.
+//! `atch room` — create, list, invite, join, show and leave rooms.
 
 use std::io::{IsTerminal, Read};
 
@@ -15,7 +15,7 @@ use crate::{
     room::RoomTicket,
 };
 
-/// The `ach room` subcommands.
+/// The `atch room` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum RoomCommand {
     /// Create a room and print it.
@@ -61,7 +61,7 @@ pub enum RoomCommand {
     },
 }
 
-/// Runs one `ach room` subcommand.
+/// Runs one `atch room` subcommand.
 pub async fn run(paths: &Paths, command: RoomCommand, json: bool) -> Result<(), CliError> {
     let mut client = connect_to(paths).await?;
     match command {

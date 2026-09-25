@@ -1,5 +1,5 @@
 {
-  description = "ach";
+  description = "atch";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -39,7 +39,7 @@
         in
         {
           default = pkgs.rustPlatform.buildRustPackage {
-            pname = "ach";
+            pname = "atch";
             version = "0.1.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;

@@ -1,4 +1,4 @@
-//! `ach init` — create the identity and database, print the ticket.
+//! `atch init` — create the identity and database, print the ticket.
 
 use iroh::SecretKey;
 use iroh_tickets::endpoint::EndpointTicket;
@@ -16,7 +16,7 @@ use crate::{
 /// Idempotent: an existing identity is never overwritten. The ticket is the
 /// live one when the daemon is running; otherwise it is derived by binding the
 /// endpoint with the stored key just long enough to read its addresses, and the
-/// chosen UDP port is recorded so `ach daemon start` reuses it.
+/// chosen UDP port is recorded so `atch daemon start` reuses it.
 pub async fn run(paths: &Paths, name: Option<String>, json: bool) -> Result<(), CliError> {
     paths.ensure_data_dir()?;
     paths.ensure_db_file()?;

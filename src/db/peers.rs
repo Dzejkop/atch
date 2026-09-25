@@ -124,6 +124,18 @@ pub fn set_last_seen(conn: &Connection, id: PeerId, at: Timestamp) -> DbResult<(
     Ok(())
 }
 
+/// Replaces a peer's alias, reporting whether a row was updated.
+///
+/// The `alias` column is unique, so the caller must first check that no other
+/// peer holds `alias`; a collision would otherwise surface as a SQLite error.
+pub fn set_alias(conn: &Connection, id: PeerId, alias: &PeerAlias) -> DbResult<bool> {
+    let changed = conn.execute(
+        "UPDATE peers SET alias = ?2 WHERE peer_id = ?1",
+        params![id.to_string(), alias.as_str()],
+    )?;
+    Ok(changed == 1)
+}
+
 /// Counts trusted peers.
 pub fn count_trusted(conn: &Connection) -> DbResult<i64> {
     let count = conn.query_row("SELECT COUNT(*) FROM peers WHERE trusted = 1", [], |row| {
@@ -225,6 +237,11 @@ impl Db {
         self.call(move |conn| set_last_seen(conn, id, at)).await
     }
 
+    /// Replaces a peer's alias, reporting whether a row was updated.
+    pub async fn set_peer_alias(&self, id: PeerId, alias: PeerAlias) -> DbResult<bool> {
+        self.call(move |conn| set_alias(conn, id, &alias)).await
+    }
+
     /// Counts trusted peers.
     pub async fn trusted_peer_count(&self) -> DbResult<i64> {
         self.call(|conn| count_trusted(conn)).await
@@ -249,7 +266,7 @@ mod tests {
     #[tokio::test]
     async fn accept_makes_a_peer_trusted_and_idempotent() {
         let tmp = TempDir::new("db-peers").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let key = SecretKey::generate();
         let id = PeerId::from_public_key(key.public());
@@ -289,7 +306,7 @@ mod tests {
     #[tokio::test]
     async fn recording_a_ticket_never_changes_trust_or_alias() {
         let tmp = TempDir::new("db-peers-ticket").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let key = SecretKey::generate();
         let id = PeerId::from_public_key(key.public());
@@ -320,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_aliases_resolve_to_none() {
         let tmp = TempDir::new("db-peers-miss").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
         assert!(db.peer_by_alias("nobody".into()).await.unwrap().is_none());
         assert!(
             db.peer(PeerId::from_public_key(SecretKey::generate().public()))
@@ -328,6 +345,34 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        db.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_alias_replaces_an_alias_and_reports_a_miss() {
+        let tmp = TempDir::new("db-peers-rename").unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
+
+        let id = PeerId::from_public_key(SecretKey::generate().public());
+        let alias = PeerAlias::parse("bob").unwrap();
+        db.accept_peer(id, Some(alias.clone()), None).await.unwrap();
+
+        let renamed = PeerAlias::parse("robert").unwrap();
+        assert!(db.set_peer_alias(id, renamed.clone()).await.unwrap());
+        assert_eq!(
+            db.peer(id).await.unwrap().unwrap().alias.as_ref(),
+            Some(&renamed)
+        );
+        assert!(db.peer_by_alias("bob".into()).await.unwrap().is_none());
+        assert_eq!(
+            db.peer_by_alias("robert".into()).await.unwrap().unwrap().id,
+            id
+        );
+
+        // A peer with no row cannot be renamed.
+        let missing = PeerId::from_public_key(SecretKey::generate().public());
+        assert!(!db.set_peer_alias(missing, renamed).await.unwrap());
+
         db.shutdown().await;
     }
 }

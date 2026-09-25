@@ -167,6 +167,65 @@ impl FromStr for Nonce {
 #[error("could not obtain randomness for a message nonce: {0}")]
 pub struct NonceError(String);
 
+/// The number of random bytes in an [`InviteToken`].
+const INVITE_TOKEN_LEN: usize = 32;
+
+/// The secret carried by a peer invite ticket.
+///
+/// The inviter stores it alongside the ticket it hands out, so a join handshake
+/// that presents the token is provably redeeming an invite the inviter issued —
+/// which is what lets the inviter trust the joiner without trusting an
+/// unsolicited handshake.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InviteToken([u8; INVITE_TOKEN_LEN]);
+
+impl InviteToken {
+    /// Wraps raw token bytes.
+    pub const fn from_bytes(bytes: [u8; INVITE_TOKEN_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Draws a fresh token from the operating system's randomness source.
+    pub fn generate() -> Result<Self, InviteTokenError> {
+        let mut bytes = [0u8; INVITE_TOKEN_LEN];
+        getrandom::fill(&mut bytes).map_err(|error| InviteTokenError(error.to_string()))?;
+        Ok(Self(bytes))
+    }
+
+    /// The raw token bytes.
+    pub const fn as_bytes(&self) -> &[u8; INVITE_TOKEN_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Display for InviteToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&encode_hex(&self.0))
+    }
+}
+
+impl fmt::Debug for InviteToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InviteToken({self})")
+    }
+}
+
+impl FromStr for InviteToken {
+    type Err = IdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = decode_hex_exact(s, INVITE_TOKEN_LEN)?;
+        let mut token = [0u8; INVITE_TOKEN_LEN];
+        token.copy_from_slice(&bytes);
+        Ok(Self(token))
+    }
+}
+
+/// Error from generating an [`InviteToken`].
+#[derive(Debug, thiserror::Error)]
+#[error("could not obtain randomness for an invite token: {0}")]
+pub struct InviteTokenError(String);
+
 /// The opaque identifier of a room. Rooms are logical: this id is what a message
 /// carries, while membership and keys live with the members.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -316,15 +375,15 @@ pub enum MessageKind {
     /// A room invite handed to a peer over an authenticated DM.
     ///
     /// The body is a [`crate::room::RoomTicket`] string; it never reaches
-    /// `ach msg recv` (see `db::messages`).
+    /// `atch msg recv` (see `db::messages`).
     RoomInvite,
     /// An accept handshake handed to a peer over an authenticated DM.
     ///
-    /// The body is the sender's own [`EndpointTicket`]; receiving it trusts the
-    /// sender and records their ticket, so accepting a peer makes the trust
-    /// mutual and messaging works both ways. Like a room invite it is a
-    /// point-to-point control message and never reaches `ach msg recv` (see
-    /// `db::messages`).
+    /// The body is an [`crate::invite::AcceptHandshake`]: the invite token plus
+    /// the sender's own [`EndpointTicket`]. Receiving one redeems an invite we
+    /// issued, so it authorizes the trust and records the sender's ticket. Like
+    /// a room invite it is a point-to-point control message and never reaches
+    /// `atch msg recv` (see `db::messages`).
     PeerAccept,
 }
 
@@ -382,7 +441,7 @@ pub struct UnknownMessageKind(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustState {
-    /// Accepted by an explicit `ach peer accept`; DMs to this peer are allowed.
+    /// Accepted by an explicit `atch peer accept`; DMs to this peer are allowed.
     Trusted,
     /// Known but not accepted; sending is refused.
     Untrusted,
@@ -431,7 +490,7 @@ pub enum Channel {
 /// bookkeeping.
 ///
 /// Unlike [`Channel`], a DM channel is bound to a specific remote peer from
-/// *this* node's point of view, which is what `ach msg recv --dm <alias>` and
+/// *this* node's point of view, which is what `atch msg recv --dm <alias>` and
 /// per-peer read cursors need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelKey {
@@ -547,7 +606,95 @@ impl From<PeerAlias> for String {
     }
 }
 
-/// Error from validating a room name or peer alias.
+/// A way to name a known peer on the command line.
+///
+/// Grammar:
+///
+/// - `@name` is a local alias,
+/// - a bare string is an endpoint id, or any prefix of one that is unique among
+///   the known peers.
+///
+/// The sigil is what disambiguates, so a peer whose alias looks like hex is
+/// still reachable as `@that-name`, and a short prefix like `a3f9` reaches a
+/// peer whose full id starts with it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PeerRef {
+    /// A local alias, written `@name`.
+    Alias(PeerAlias),
+    /// A (possibly partial) endpoint id, written bare.
+    Prefix(String),
+}
+
+/// Longest endpoint id prefix a [`PeerRef`] will accept.
+const PEER_ID_HEX_LEN: usize = 64;
+
+impl PeerRef {
+    /// Parses `@alias` or a bare endpoint-id prefix.
+    pub fn parse(input: &str) -> Result<Self, PeerRefError> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Err(PeerRefError::Empty);
+        }
+        if let Some(rest) = input.strip_prefix('@') {
+            return match PeerAlias::parse(rest) {
+                Ok(alias) => Ok(PeerRef::Alias(alias)),
+                Err(NameError::Empty) => Err(PeerRefError::MissingName),
+                Err(source) => Err(PeerRefError::InvalidAlias { source }),
+            };
+        }
+        if input.len() > PEER_ID_HEX_LEN || !input.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(PeerRefError::NotAnIdPrefix(input.to_owned()));
+        }
+        Ok(PeerRef::Prefix(input.to_ascii_lowercase()))
+    }
+
+    /// The prefix, lowercased, when this is a bare id reference.
+    pub fn prefix(&self) -> Option<&str> {
+        match self {
+            PeerRef::Alias(_) => None,
+            PeerRef::Prefix(prefix) => Some(prefix),
+        }
+    }
+}
+
+impl fmt::Display for PeerRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerRef::Alias(alias) => write!(f, "@{alias}"),
+            PeerRef::Prefix(prefix) => f.write_str(prefix),
+        }
+    }
+}
+
+impl FromStr for PeerRef {
+    type Err = PeerRefError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Error from parsing a [`PeerRef`].
+#[derive(Debug, thiserror::Error)]
+pub enum PeerRefError {
+    /// The reference was empty or only whitespace.
+    #[error("peer reference is empty")]
+    Empty,
+    /// A `@` sigil was not followed by a name.
+    #[error("`@` must be followed by an alias")]
+    MissingName,
+    /// The alias was invalid.
+    #[error("invalid alias: {source}")]
+    InvalidAlias {
+        /// The cause.
+        #[source]
+        source: NameError,
+    },
+    /// A bare reference was not a plausible endpoint-id prefix.
+    #[error("`{0}` is not an endpoint id prefix; write `@{0}` for an alias")]
+    NotAnIdPrefix(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NameError {
     /// The name was empty.
@@ -587,7 +734,7 @@ fn validate_name(s: &str) -> Result<String, NameError> {
 // Targets
 // ---------------------------------------------------------------------------
 
-/// A parsed destination for `ach msg send` / `ach msg recv`.
+/// A parsed destination for `atch msg send` / `atch msg recv`.
 ///
 /// Grammar (per the command surface):
 ///
@@ -728,6 +875,90 @@ pub struct Peer {
     pub accepted_at: Option<Timestamp>,
     /// When the peer was last seen online.
     pub last_seen_at: Option<Timestamp>,
+}
+
+/// How a peer is rendered when it is displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeerFormat {
+    /// The alias when one is set, otherwise the shortest unique id prefix.
+    #[default]
+    Alias,
+    /// Always the shortest unique id prefix.
+    Short,
+    /// Always the full endpoint id.
+    Full,
+}
+
+impl PeerFormat {
+    /// Parses a `--peer-format` value.
+    pub fn parse(raw: &str) -> Result<Self, PeerFormatError> {
+        match raw {
+            "alias" => Ok(PeerFormat::Alias),
+            "short" => Ok(PeerFormat::Short),
+            "full" => Ok(PeerFormat::Full),
+            other => Err(PeerFormatError(other.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for PeerFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PeerFormat::Alias => "alias",
+            PeerFormat::Short => "short",
+            PeerFormat::Full => "full",
+        })
+    }
+}
+
+impl FromStr for PeerFormat {
+    type Err = PeerFormatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Error from parsing a [`PeerFormat`].
+#[derive(Debug, thiserror::Error)]
+#[error("unknown peer format `{0}`; expected `alias`, `short` or `full`")]
+pub struct PeerFormatError(String);
+
+/// Shortest id prefix used when shortening, so a short prefix stays readable.
+const MIN_ID_PREFIX: usize = 4;
+
+impl Peer {
+    /// The label to show for this peer under `format`.
+    ///
+    /// `all` is the set the peer is displayed alongside; shortening lengthens the
+    /// prefix until it is unique within it, so two peers never render alike.
+    pub fn label(&self, all: &[Peer], format: PeerFormat) -> String {
+        match format {
+            PeerFormat::Full => self.id.to_string(),
+            PeerFormat::Short => self.short_id(all),
+            PeerFormat::Alias => self
+                .alias
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| self.short_id(all)),
+        }
+    }
+
+    /// The shortest prefix of this peer's id that is unique within `all`.
+    pub fn short_id(&self, all: &[Peer]) -> String {
+        let full = self.id.to_string();
+        for len in MIN_ID_PREFIX..full.len() {
+            let prefix = &full[..len];
+            let matches = all
+                .iter()
+                .filter(|peer| peer.id.to_string().starts_with(prefix))
+                .count();
+            if matches == 1 {
+                return prefix.to_owned();
+            }
+        }
+        full
+    }
 }
 
 /// A room.
@@ -896,9 +1127,11 @@ macro_rules! string_newtype_serde {
 string_newtype_serde!(PeerId, iroh::KeyParsingError);
 string_newtype_serde!(MessageId, blake3::HexError);
 string_newtype_serde!(Nonce, IdError);
+string_newtype_serde!(InviteToken, IdError);
 string_newtype_serde!(RoomId, IdError);
 string_newtype_serde!(RoomName, NameError);
 string_newtype_serde!(PeerAlias, NameError);
+string_newtype_serde!(PeerRef, PeerRefError);
 string_newtype_serde!(Timestamp, TimestampError);
 string_newtype_serde!(Target, TargetError);
 
@@ -1057,6 +1290,51 @@ mod tests {
         assert_eq!(json, "\"@bob\"");
         assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), target);
         assert!(serde_json::from_str::<Target>("\"\"").is_err());
+    }
+
+    #[test]
+    fn a_peer_ref_is_a_sigil_alias_or_a_bare_id_prefix() {
+        let alias = PeerRef::parse("@bob").unwrap();
+        assert_eq!(alias, PeerRef::Alias(PeerAlias::parse("bob").unwrap()));
+        assert_eq!(alias.to_string(), "@bob");
+
+        // A bare token is always an id prefix, never an alias.
+        assert_eq!(
+            PeerRef::parse("a3f9").unwrap(),
+            PeerRef::Prefix("a3f9".into())
+        );
+        assert_eq!(
+            PeerRef::parse("A3F9").unwrap(),
+            PeerRef::Prefix("a3f9".into())
+        );
+
+        let key = iroh::SecretKey::generate();
+        let id = PeerId::from_public_key(key.public());
+        assert_eq!(
+            PeerRef::parse(&id.to_string()).unwrap(),
+            PeerRef::Prefix(id.to_string())
+        );
+
+        // `@` still forces the alias reading, even for hex-looking text.
+        assert_eq!(
+            PeerRef::parse(&format!("@{id}")).unwrap(),
+            PeerRef::Alias(PeerAlias::parse(&id.to_string()).unwrap())
+        );
+
+        assert!(PeerRef::parse("").is_err());
+        assert!(PeerRef::parse("@").is_err());
+        assert!(
+            PeerRef::parse("not-hex").is_err(),
+            "a bare word is not an id"
+        );
+    }
+
+    #[test]
+    fn peer_ref_serde_is_the_canonical_string() {
+        let reference = PeerRef::Prefix("a3f9".into());
+        let json = serde_json::to_string(&reference).unwrap();
+        assert_eq!(json, "\"a3f9\"");
+        assert_eq!(serde_json::from_str::<PeerRef>(&json).unwrap(), reference);
     }
 
     #[test]

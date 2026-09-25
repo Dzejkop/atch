@@ -1,4 +1,4 @@
-//! `ach daemon start` — daemonize (default) or run in the foreground, then report status.
+//! `atch daemon start` — daemonize (default) or run in the foreground, then report status.
 
 use std::{
     process::{Command, Stdio},
@@ -86,7 +86,7 @@ async fn wait_for_ready(paths: &Paths, child: &mut std::process::Child) -> Resul
         match child.try_wait() {
             Ok(Some(status)) => {
                 return Err(CliError::message(format!(
-                    "the daemon exited during startup ({status}); run `ach daemon run` to see why"
+                    "the daemon exited during startup ({status}); run `atch daemon run` to see why"
                 )));
             }
             Ok(None) => {}

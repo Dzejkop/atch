@@ -1,15 +1,16 @@
-//! `ach msg list` — read recent messages without consuming them.
+//! `atch msg list` — read recent messages without consuming them.
 
 use crate::{
     cli::{CliError, connect_to, recv},
     ipc::{HistoryParams, Method, RecvResult},
+    model::PeerFormat,
     paths::Paths,
 };
 
 /// The newest messages `list` returns when `--limit` is not given.
 pub const DEFAULT_LIMIT: u32 = 50;
 
-/// The `ach msg list` flags.
+/// The `atch msg list` flags.
 #[derive(Debug, Clone)]
 pub struct ListOptions {
     /// Restrict to a room.
@@ -22,6 +23,8 @@ pub struct ListOptions {
     pub unread: bool,
     /// Emit JSON.
     pub json: bool,
+    /// How peers are labelled.
+    pub format: PeerFormat,
 }
 
 /// Lists messages, oldest first, leaving every read cursor untouched.
@@ -34,5 +37,6 @@ pub async fn run(paths: &Paths, options: ListOptions) -> Result<(), CliError> {
         unread: options.unread,
     };
     let result: RecvResult = client.call(Method::History, params).await?;
-    recv::print_messages(&result.messages, options.json)
+    let peers = recv::known_peers(&mut client).await?;
+    recv::print_messages(&result.messages, &peers, options.format, options.json)
 }

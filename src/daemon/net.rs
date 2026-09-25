@@ -6,8 +6,8 @@
 //!   set, then binds each envelope's authorship to the authenticated peer with
 //!   [`Envelope::verify_from`]. Accepted messages are stored idempotently and
 //!   published on the bus before the ack is written. An untrusted peer may only
-//!   deliver an accept handshake ([`MessageKind::PeerAccept`]), which trusts it
-//!   and records its ticket so the relationship is mutual.
+//!   deliver an accept handshake ([`MessageKind::PeerAccept`]) that redeems an
+//!   invite we issued; that is what authorizes trusting it.
 //! * **Outbound** — [`spawn_outbox`] drains the outbox, dials each peer by its
 //!   stored ticket, waits for the ack and either marks the message delivered or
 //!   reschedules it with bounded exponential backoff.
@@ -47,13 +47,14 @@ use crate::{
         rooms::Rooms,
     },
     db::{Db, outbox::OutboxEntry},
+    invite::AcceptHandshake,
     ipc::Event,
     model::{Channel, ChannelKey, Message, MessageId, MessageKind, PeerId, Timestamp},
     room::RoomTicket,
 };
 
 /// Environment variable selecting the iroh preset.
-pub const RELAY_ENV: &str = "ACH_RELAY";
+pub const RELAY_ENV: &str = "ATCH_RELAY";
 
 /// How long to wait for a home relay before giving up, when relays are enabled.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,8 +131,8 @@ impl RelaySetting {
 /// Binds an endpoint with `secret`'s identity under the chosen preset.
 ///
 /// `bind_addr` restricts the endpoint to a single IPv4 socket; that is what
-/// makes a ticket's direct addresses reproducible across an `ach init` and a
-/// later `ach daemon start`. When absent, the platform defaults are used.
+/// makes a ticket's direct addresses reproducible across an `atch init` and a
+/// later `atch daemon start`. When absent, the platform defaults are used.
 pub async fn build_endpoint(
     secret: &SecretKey,
     relay: RelaySetting,
@@ -181,7 +182,7 @@ pub fn write_port(path: &Path, port: u16) -> io::Result<()> {
 /// An explicit `bind_addr` (tests) wins. When neither is set, an ephemeral IPv4
 /// socket is used. If the recorded port is taken, the endpoint falls back to an
 /// ephemeral one. Unless `bind_addr` was explicit, the bound IPv4 port is
-/// written back, so a ticket printed by `ach init` keeps pointing at the daemon.
+/// written back, so a ticket printed by `atch init` keeps pointing at the daemon.
 pub async fn bind_endpoint(
     secret: &SecretKey,
     relay: RelaySetting,
@@ -578,8 +579,8 @@ impl ProtocolHandler for DmHandler {
         let remote = PeerId::from_public_key(connection.remote_id());
         if !self.is_trusted(remote).await {
             // An untrusted peer gets exactly one frame, and only an accept
-            // handshake is honoured. That is the greeting an accepting peer
-            // sends us so the trust becomes mutual; anything else is dropped.
+            // handshake that redeems one of our invites is honoured; anything
+            // else is dropped.
             self.accept_handshake(&connection, remote).await;
             return Ok(());
         }
@@ -700,23 +701,32 @@ impl DmHandler {
         Ok(envelope.id)
     }
 
-    /// Trusts the sender of an accept handshake and records their ticket.
+    /// Trusts the sender of an accept handshake that redeemed one of our invites.
     ///
-    /// The handshake carries the sender's own endpoint ticket, so accepting a
-    /// peer both grants them a way to dial us and proves the ticket belongs to
-    /// the authenticated sender.
+    /// The handshake carries the invite token and the sender's own endpoint
+    /// ticket, so we only trust a peer that proves it redeemed an invite we
+    /// issued; the ticket is authenticated by the connection's peer id.
     async fn trust_handshake(&self, body: &str, from: PeerId) -> Result<()> {
-        let ticket: EndpointTicket = body
-            .parse()
-            .context("an accept handshake did not carry an endpoint ticket")?;
-        if PeerId::from_public_key(ticket.endpoint_addr().id) != from {
+        let handshake: AcceptHandshake =
+            serde_json::from_str(body).context("an accept handshake did not decode")?;
+        if PeerId::from_public_key(handshake.ticket.endpoint_addr().id) != from {
             bail!("an accept handshake carried a ticket for a different peer");
         }
-        self.db
-            .accept_peer(from, None, Some(ticket.clone()))
+        let invite = self
+            .db
+            .invite(handshake.token)
             .await
-            .context("trusting the accepting peer")?;
-        self.rooms.remember_ticket(&ticket);
+            .context("looking up the redeemed invite")?
+            .context("the accept handshake did not redeem a known invite")?;
+        if !invite.is_live(Timestamp::now()) {
+            bail!("the redeemed invite has expired");
+        }
+        // An invite names nobody; the peer is named later with `peer rename`.
+        self.db
+            .accept_peer(from, None, Some(handshake.ticket.clone()))
+            .await
+            .context("trusting the invited peer")?;
+        self.rooms.remember_ticket(&handshake.ticket);
         Ok(())
     }
 

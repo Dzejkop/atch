@@ -16,20 +16,19 @@ use ratatui::{
 
 use crate::{
     cli::{CliError, connect_to, output},
-    ipc::{HistoryParams, Method, RecvResult},
-    model::Message,
+    ipc::{HistoryParams, Method, PeersResult, RecvResult},
+    model::{Message, Peer, PeerFormat},
     paths::Paths,
 };
 
-pub async fn run(paths: &Paths) -> Result<(), CliError> {
+pub async fn run(paths: &Paths, format: PeerFormat) -> Result<(), CliError> {
     let mut client = connect_to(paths).await?;
-    let mut messages = Vec::new();
     let result: RecvResult = client
         .call(Method::History, HistoryParams::default())
         .await?;
-    messages.extend(result.messages);
+    let peers: PeersResult = client.call(Method::Peers, ()).await?;
 
-    TerminalSession::start()?.run(&messages)
+    TerminalSession::start()?.run(&result.messages, &peers.peers, format)
 }
 
 struct TerminalSession {
@@ -53,8 +52,13 @@ impl TerminalSession {
         }
     }
 
-    fn run(mut self, messages: &[Message]) -> Result<(), CliError> {
-        draw_loop(&mut self.terminal, messages)
+    fn run(
+        mut self,
+        messages: &[Message],
+        peers: &[Peer],
+        format: PeerFormat,
+    ) -> Result<(), CliError> {
+        draw_loop(&mut self.terminal, messages, peers, format)
     }
 }
 
@@ -69,6 +73,8 @@ impl Drop for TerminalSession {
 fn draw_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     messages: &[Message],
+    peers: &[Peer],
+    format: PeerFormat,
 ) -> Result<(), CliError> {
     loop {
         terminal.draw(|frame| {
@@ -79,7 +85,7 @@ fn draw_loop(
             ])
             .areas(frame.area());
             frame.render_widget(
-                Paragraph::new("ach / agent conversation history")
+                Paragraph::new("atch / agent conversation history")
                     .style(
                         Style::default()
                             .fg(Color::Cyan)
@@ -90,7 +96,9 @@ fn draw_loop(
             );
             let items: Vec<ListItem> = messages
                 .iter()
-                .map(|message| ListItem::new(Line::raw(output::message_line(message))))
+                .map(|message| {
+                    ListItem::new(Line::raw(output::message_line(message, peers, format)))
+                })
                 .collect();
             frame.render_widget(
                 List::new(items).block(Block::bordered().title(format!(
@@ -102,7 +110,7 @@ fn draw_loop(
             );
             frame.render_widget(
                 Paragraph::new(
-                    "q / Esc: close   Use `ach msg recv --follow` for a live agent feed",
+                    "q / Esc: close   Use `atch msg recv --follow` for a live agent feed",
                 )
                 .style(Style::default().fg(Color::DarkGray)),
                 footer,

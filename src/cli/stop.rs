@@ -1,4 +1,4 @@
-//! `ach daemon stop` — ask the daemon to shut down and wait for the socket to go away.
+//! `atch daemon stop` — ask the daemon to shut down and wait for the socket to go away.
 
 use std::time::{Duration, Instant};
 

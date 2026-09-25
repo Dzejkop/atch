@@ -1,4 +1,4 @@
-//! The `ach` command line: one module per command, plus shared output helpers.
+//! The `atch` command line: one module per command, plus shared output helpers.
 //!
 //! Commands are thin: they take the resolved [`Paths`], talk to the daemon over
 //! the Unix socket ([`crate::ipc::Client`]) and render the result. Human text

@@ -100,7 +100,7 @@ impl Daemon {
     /// Opens the store, binds the endpoint and the RPC socket, and starts the
     /// router and outbox worker.
     ///
-    /// Fails if `ach init` has not run or another daemon holds the pidfile.
+    /// Fails if `atch init` has not run or another daemon holds the pidfile.
     pub async fn start(config: DaemonConfig) -> Result<Self> {
         config
             .paths
@@ -120,7 +120,7 @@ impl Daemon {
         let identity = db
             .require_identity()
             .await
-            .context("loading the identity; run `ach init` first")?;
+            .context("loading the identity; run `atch init` first")?;
 
         let endpoint = net::bind_endpoint(
             &identity.secret_key,

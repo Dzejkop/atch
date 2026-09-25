@@ -1,4 +1,4 @@
-# ach — agent messaging over iroh
+# atch — agent messaging over iroh
 
 ## 1. Goal
 
@@ -15,9 +15,9 @@ object. Membership and keys live with the members.
 |---|---|
 | Phasing | **P0 = daemon + CLI + DMs.** Rooms/gossip, blobs, TUI, web are later phases. |
 | Room membership | Explicit invites: `room create` / `room invite` / `room join`. |
-| IPC | Unix socket, NDJSON. `ach web` adds axum on 127.0.0.1 only. |
+| IPC | Unix socket, NDJSON. `atch web` adds axum on 127.0.0.1 only. |
 | Agent CLI | Sigils (`#room`, `@alias`) + NDJSON output; body from argv or stdin; `--file` later. |
-| Process model | `ach init` (identity + db + ticket), `ach start`/`ach stop` (daemon), `ach run` (foreground). |
+| Process model | `atch init` (identity + db + ticket), `atch start`/`atch stop` (daemon), `atch run` (foreground). |
 | Room encryption | **Open decision — see §7.** P0 does not depend on the answer. |
 
 ## 3. Verified facts this design rests on
@@ -34,7 +34,7 @@ Versions checked on 2026-09-21 via crates.io.
   `iroh_tickets::endpoint::EndpointTicket` (`Display` = `endpoint` + base32, `FromStr` = round-trip).
   So tickets, not addresses, are what we print and accept.
 - `EndpointAddr { id, addrs }` where addrs includes direct IPs **and** the relay URL — so a ticket
-  carries everything needed to connect, and `ach accept <ticket>` works **without** discovery.
+  carries everything needed to connect, and `atch accept <ticket>` works **without** discovery.
 - **`RouterBuilder::incoming_filter` cannot allowlist peers**: it runs before the TLS handshake, and
   `Incoming` exposes only `remote_addr()`, `local_addr()`, `decrypt()`, `accept()`, `refuse()` — no
   `remote_id()`. Identity gating must happen inside the protocol handler via `connection.remote_id()`.
@@ -51,14 +51,14 @@ Versions checked on 2026-09-21 via crates.io.
 ## 4. Architecture
 
 ```
-┌─ ach (CLI, clap) ────────────┐        ┌─ ach tui / ach web (later) ─┐
+┌─ atch (CLI, clap) ────────────┐        ┌─ atch tui / atch web (later) ─┐
 │  human text or NDJSON        │        │  same RPC, own renderers    │
 └──────────┬───────────────────┘        └──────────┬──────────────────┘
            │ NDJSON over unix socket               │
            ▼                                       ▼
-┌──────────────────────── ach daemon (ach run) ─────────────────────────┐
+┌──────────────────────── atch daemon (atch run) ─────────────────────────┐
 │  rpc server ── event bus (tokio broadcast) ── sqlite (rusqlite)        │
-│  iroh Endpoint + Router:  ALPN ach/dm/0  (later: ach/room/0, blobs)    │
+│  iroh Endpoint + Router:  ALPN atch/dm/0  (later: atch/room/0, blobs)    │
 │  outbox worker (retry/ack)         inbound handler (verify, store)     │
 └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -71,16 +71,18 @@ Sockets: `UnixListener`, file mode 0600, stale-socket reclaim by `connect()` pro
 ### 5.1 Command surface
 
 ```
-ach init [--name <name>]         # create identity + db, print ticket. Idempotent.
-ach start [--detach]             # start daemon (default: detach), waits for readiness
-ach stop                         # stop daemon
-ach run                          # daemon in the foreground (debugging)
-ach status                       # identity, ticket, peer count, daemon state
-ach accept <ticket> [<alias>]    # trust a peer, assign alias; greets it back with our ticket (mutual)
-ach peers                        # list trusted peers
-ach send <target> <text...>      # target: #room | room | @alias | <ticket>
-ach broadcast <text...>          # DM to every trusted peer
-ach recv [--wait] [--timeout <d>] [--json] [--room <r>|--dm <alias>] [--no-wait]
+atch init [--name <name>]         # create identity + db, print ticket. Idempotent.
+atch start [--detach]             # start daemon (default: detach), waits for readiness
+atch stop                         # stop daemon
+atch run                          # daemon in the foreground (debugging)
+atch status                       # identity, ticket, peer count, daemon state
+atch peer invite [--ttl <d>]      # mint an invite ticket to hand to a peer
+atch peer accept <ticket>         # redeem an invite; trusts the inviter and greets back
+atch peer rename <peer> <alias>   # name a peer: @alias or a unique id prefix
+atch peer list                    # list trusted peers
+atch send <target> <text...>      # target: #room | room | @alias | <ticket>
+atch broadcast <text...>          # DM to every trusted peer
+atch recv [--wait] [--timeout <d>] [--json] [--room <r>|--dm <alias>] [--no-wait]
 ```
 
 Rules:
@@ -94,7 +96,7 @@ Rules:
   returns immediately, `--follow` streams every message as NDJSON indefinitely.
 - Exit codes: 0 ok, 1 error, 2 usage, 3 timeout expired with no message (only with `--timeout`).
 
-P0 ships DMs only. Rooms exist in the schema and in the target parser, but `ach send #room` in P0
+P0 ships DMs only. Rooms exist in the schema and in the target parser, but `atch send #room` in P0
 returns "rooms land in the next phase" rather than pretending.
 
 ### 5.2 Daemon RPC (NDJSON, one JSON object per line)
@@ -109,7 +111,7 @@ returns "rooms land in the next phase" rather than pretending.
 Methods: `identity`, `status`, `accept`, `send`, `broadcast`, `recv`, `subscribe`, `peers`, `ping`,
 `stop`. `recv` with `--follow`/`--wait` keeps the connection open and streams events.
 
-### 5.3 Wire protocol (ALPN `ach/dm/0`)
+### 5.3 Wire protocol (ALPN `atch/dm/0`)
 
 One length-delimited JSON envelope per message on a bi stream, plus a uni-stream ack. Envelope:
 
@@ -138,7 +140,7 @@ Migrations via `rusqlite_migration`. P0 creates the full shape so P1/P2 need no 
 - `messages` — `id` PK, `room_id` NULL, `sender_id`, `recipient_id` NULL, `kind`, `body`,
   `blob_hash` NULL, `ts`, `lamport`, `seq` (per-channel monotonic), `sig`
 - `outbox` — `message_id`, `peer_id`, `attempts`, `next_attempt_at`, `acked_at`
-- `read_cursor` — `channel` PK, `last_seq` (what `ach recv` advances)
+- `read_cursor` — `channel` PK, `last_seq` (what `atch recv` advances)
 - `events` — append-only feed for `--follow`, TUI and web
 
 Notes: `seq`/`lamport`/content-addressed `id` from day one; rusqlite is synchronous, so all DB work
@@ -251,7 +253,7 @@ boundary is the ciphertext.
   `BlobTicket` in the message, `downloader.download(hash, provider)` on receipt, `export` to a path.
   P0/P1 messages already carry `blob_hash`, so this is additive.
 - **P4 TUI**: `ratatui 0.30` (crossterm is the default backend) with `edtui 0.11` for input.
-  Architecture: `ach tui` is just another RPC client — a `tokio::select!` over socket events, crossterm
+  Architecture: `atch tui` is just another RPC client — a `tokio::select!` over socket events, crossterm
   input, and a tick, with a real `App` struct and an action enum. Explicitly not simpchat's approach
   of a 1000-line `ui.rs` with ~15 loose `main`-local mutable variables; borrow its good parts only
   (view-model rendering, `Clear`-based popups, peer colour hashing, pinned-to-bottom history).
@@ -277,4 +279,4 @@ boundary is the ciphertext.
    needed for offline catch-up is also the Delivery Service. P0 is unaffected either way.
 2. Whether `recv` should advance a single global cursor or per-channel cursors (plan assumes
    per-channel, with a global cursor as the union).
-3. Whether `ach start` should also serve the web UI by default or only with `--web`.
+3. Whether `atch start` should also serve the web UI by default or only with `--web`.

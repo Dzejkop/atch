@@ -44,17 +44,19 @@ use crate::{
         rooms::Rooms,
     },
     db::{Db, identity::Identity, messages, outbox},
+    invite::{AcceptHandshake, InviteTicket},
     ipc::{
         AcceptParams, AcceptResult, BroadcastFileParams, BroadcastParams, BroadcastResult,
         DaemonState, ErrorKind, Event, EventKind, Frame, HistoryParams, IdentityResult, MAX_LINE,
-        Method, PeersResult, RecvParams, RecvResult, Request, Response, RoomCreateParams,
-        RoomInviteParams, RoomInviteResult, RoomJoinParams, RoomLeaveResult, RoomListResult,
-        RoomNameParams, RoomResult, RoomSummary, RpcError, SendFileParams, SendParams, SendResult,
-        StatusResult, SubscribeParams,
+        Method, PeerInviteParams, PeerInviteResult, PeerRenameParams, PeerRenameResult,
+        PeersResult, RecvParams, RecvResult, Request, Response, RoomCreateParams, RoomInviteParams,
+        RoomInviteResult, RoomJoinParams, RoomLeaveResult, RoomListResult, RoomNameParams,
+        RoomResult, RoomSummary, RpcError, SendFileParams, SendParams, SendResult, StatusResult,
+        SubscribeParams,
     },
     model::{
-        Channel, ChannelKey, Message, MessageId, MessageKind, Nonce, PeerAlias, PeerId, Room,
-        RoomId, RoomName, Target, Timestamp, TrustState,
+        Channel, ChannelKey, InviteToken, Message, MessageId, MessageKind, Nonce, Peer, PeerAlias,
+        PeerId, PeerRef, Room, RoomId, RoomName, Target, Timestamp, TrustState,
     },
     room::RoomTicket,
 };
@@ -225,7 +227,9 @@ async fn dispatch(
         Method::Identity => identity(state).await,
         Method::Status => status(state).await,
         Method::Peers => peers(state).await,
+        Method::PeerRename => peer_rename(state, &request).await,
         Method::Accept => accept(state, &request).await,
+        Method::PeerInvite => peer_invite(state, &request).await,
         Method::Send => send(state, &request).await,
         Method::SendFile => send_file(state, &request).await,
         Method::Broadcast => broadcast(state, &request).await,
@@ -315,21 +319,126 @@ async fn peers(state: &RpcState) -> Result<Value, RpcError> {
     to_value(PeersResult { peers })
 }
 
-async fn accept(state: &RpcState, request: &Request) -> Result<Value, RpcError> {
-    let params: AcceptParams = params(request, "accept")?;
-    let peer_id = PeerId::from_public_key(params.ticket.endpoint_addr().id);
+async fn peer_rename(state: &RpcState, request: &Request) -> Result<Value, RpcError> {
+    let params: PeerRenameParams = params(request, "peer_rename")?;
+    let peer = resolve_peer(state, &params.peer).await?;
+    // `peers.alias` is unique; refuse to steal an alias from another peer with a
+    // clear message rather than letting SQLite raise a constraint error.
+    if let Some(existing) = state
+        .db
+        .peer_by_alias(params.alias.to_string())
+        .await
+        .map_err(internal)?
+        && existing.id != peer.id
+    {
+        return Err(RpcError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "alias `{}` is already used by {}",
+                params.alias, existing.id
+            ),
+        ));
+    }
+    if !state
+        .db
+        .set_peer_alias(peer.id, params.alias)
+        .await
+        .map_err(internal)?
+    {
+        return Err(RpcError::new(
+            ErrorKind::UnknownPeer,
+            "the peer vanished before it could be renamed",
+        ));
+    }
     let peer = state
         .db
-        .accept_peer(peer_id, params.alias, Some(params.ticket.clone()))
+        .peer(peer.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| RpcError::new(ErrorKind::UnknownPeer, "the peer vanished after renaming"))?;
+    to_value(PeerRenameResult { peer })
+}
+
+/// Resolves a peer reference: `@alias`, or a unique endpoint-id prefix.
+async fn resolve_peer(state: &RpcState, peer: &PeerRef) -> Result<Peer, RpcError> {
+    match peer {
+        PeerRef::Alias(alias) => state
+            .db
+            .peer_by_alias(alias.to_string())
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::UnknownPeer,
+                    format!("no peer is known by the alias `{alias}`"),
+                )
+            }),
+        PeerRef::Prefix(prefix) => {
+            let matches: Vec<Peer> = state
+                .db
+                .peers()
+                .await
+                .map_err(internal)?
+                .into_iter()
+                .filter(|known| known.id.to_string().starts_with(prefix.as_str()))
+                .collect();
+            match matches.len() {
+                0 => Err(RpcError::new(
+                    ErrorKind::UnknownPeer,
+                    format!("no peer's id starts with `{prefix}`"),
+                )),
+                1 => Ok(matches.into_iter().next().expect("one match")),
+                _ => Err(RpcError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "`{prefix}` matches {} peers; use a longer prefix",
+                        matches.len()
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+async fn peer_invite(state: &RpcState, request: &Request) -> Result<Value, RpcError> {
+    let params: PeerInviteParams = params(request, "peer_invite")?;
+    let token = InviteToken::generate().map_err(|error| internal(error.to_string()))?;
+    let ttl = i64::try_from(params.ttl_ms / 1000).unwrap_or(i64::MAX);
+    let now = Timestamp::now();
+    let expires_at = Timestamp::from_unix_seconds(now.unix_seconds().saturating_add(ttl))
+        .map_err(|error| internal(error.to_string()))?;
+    state
+        .db
+        .create_invite(token, expires_at)
+        .await
+        .map_err(internal)?;
+    // Best effort: drop anything already past its expiry so the table stays small.
+    let _ = state.db.purge_expired_invites().await;
+    let ticket = InviteTicket::new(EndpointTicket::new(state.endpoint.addr()), token);
+    to_value(PeerInviteResult { ticket, expires_at })
+}
+
+async fn accept(state: &RpcState, request: &Request) -> Result<Value, RpcError> {
+    let params: AcceptParams = params(request, "accept")?;
+    let inviter = params.ticket.inviter().clone();
+    let peer_id = params.ticket.inviter_id();
+    // An invite names nobody: the inviter is trusted here, and either side can
+    // name the other later with `peer rename`.
+    let peer = state
+        .db
+        .accept_peer(peer_id, None, Some(inviter.clone()))
         .await
         .map_err(internal)?;
     // Keep the peer addressable for direct room sync when offline.
-    state.rooms.remember_ticket(&params.ticket);
-    // Greet the peer with our own ticket so the trust becomes mutual: it trusts
-    // us and learns how to dial back, not just receive from us. Delivery goes
-    // through the outbox, so an offline peer still gets it on a later attempt.
-    let local_ticket = EndpointTicket::new(state.endpoint.addr());
-    store_accept_dm(state, peer_id, &local_ticket).await?;
+    state.rooms.remember_ticket(&inviter);
+    // Prove we redeemed the invite, and hand back our own ticket so the inviter
+    // can trust us and dial us: the token authorizes the trust, so the inviter
+    // never has to trust an unsolicited handshake.
+    let handshake = AcceptHandshake {
+        token: params.ticket.token(),
+        ticket: EndpointTicket::new(state.endpoint.addr()),
+    };
+    store_accept_dm(state, peer_id, handshake).await?;
     to_value(AcceptResult { peer })
 }
 
@@ -388,7 +497,7 @@ async fn send_payload(
             if peer.trust != TrustState::Trusted {
                 return Err(RpcError::new(
                     ErrorKind::NotTrusted,
-                    format!("peer `{alias}` has not been accepted; run `ach peer accept`"),
+                    format!("peer `{alias}` has not been accepted; run `atch peer accept`"),
                 ));
             }
             let message_ids =
@@ -665,19 +774,20 @@ async fn store_invite_dm(
 
 /// Stores an accept handshake as a DM and queues it for delivery.
 ///
-/// The body is our own endpoint ticket, so the recipient can trust us and dial
-/// back. Like a room invite it is a point-to-point control message and is never
-/// published on the bus.
+/// The body is the invite token plus our own endpoint ticket, so the inviter can
+/// verify we redeemed its invite and dial us back. Like a room invite it is a
+/// point-to-point control message and is never published on the bus.
 async fn store_accept_dm(
     state: &RpcState,
     peer: PeerId,
-    ticket: &EndpointTicket,
+    handshake: AcceptHandshake,
 ) -> Result<(), RpcError> {
+    let body = serde_json::to_string(&handshake).map_err(internal)?;
     store_and_queue(
         state,
         vec![peer],
         MessageKind::PeerAccept,
-        ticket.to_string(),
+        body,
         None,
         false,
     )

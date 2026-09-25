@@ -1,13 +1,14 @@
-//! `ach msg` — send, broadcast, receive and list messages.
+//! `atch msg` — send, broadcast, receive and list messages.
 
 use clap::Subcommand;
 
 use crate::{
     cli::{self, CliError, broadcast, list, recv, send},
+    model::PeerFormat,
     paths::Paths,
 };
 
-/// The `ach msg` subcommands.
+/// The `atch msg` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum MsgCommand {
     /// Send to a room, alias or ad-hoc ticket.
@@ -73,8 +74,13 @@ pub enum MsgCommand {
     },
 }
 
-/// Runs one `ach msg` subcommand.
-pub async fn run(paths: &Paths, command: MsgCommand, json: bool) -> Result<(), CliError> {
+/// Runs one `atch msg` subcommand.
+pub async fn run(
+    paths: &Paths,
+    command: MsgCommand,
+    json: bool,
+    format: PeerFormat,
+) -> Result<(), CliError> {
     match command {
         MsgCommand::Send { target, file, text } => send::run(paths, target, text, file, json).await,
         MsgCommand::Broadcast { file, text } => broadcast::run(paths, text, file, json).await,
@@ -100,6 +106,7 @@ pub async fn run(paths: &Paths, command: MsgCommand, json: bool) -> Result<(), C
                     room,
                     dm,
                     json,
+                    format,
                 },
             )
             .await
@@ -118,6 +125,7 @@ pub async fn run(paths: &Paths, command: MsgCommand, json: bool) -> Result<(), C
                     limit,
                     unread,
                     json,
+                    format,
                 },
             )
             .await

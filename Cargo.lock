@@ -3,38 +3,6 @@
 version = 4
 
 [[package]]
-name = "ach"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "blake3",
- "bytes",
- "clap",
- "crossterm",
- "directories",
- "futures",
- "getrandom 0.4.3",
- "indicatif",
- "iroh",
- "iroh-tickets",
- "nix 0.31.3",
- "pidlock",
- "ratatui",
- "rusqlite",
- "rusqlite_migration",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -182,6 +150,38 @@ dependencies = [
  "futures",
  "pharos",
  "rustc_version",
+]
+
+[[package]]
+name = "atch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "clap",
+ "crossterm",
+ "directories",
+ "futures",
+ "getrandom 0.4.3",
+ "indicatif",
+ "iroh",
+ "iroh-tickets",
+ "nix 0.31.3",
+ "pidlock",
+ "ratatui",
+ "rusqlite",
+ "rusqlite_migration",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

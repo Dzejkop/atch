@@ -1,4 +1,4 @@
-//! `ach msg send` — send to a room, alias or ad-hoc ticket.
+//! `atch msg send` — send to a room, alias or ad-hoc ticket.
 
 use std::io::{IsTerminal, Read};
 

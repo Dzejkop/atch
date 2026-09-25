@@ -13,7 +13,8 @@ use std::{
     time::Duration,
 };
 
-use ach::{
+use atch::invite::{AcceptHandshake, InviteTicket};
+use atch::{
     attachment::Attachment,
     daemon::{
         Daemon, DaemonConfig,
@@ -25,11 +26,15 @@ use ach::{
     db::Db,
     ipc::{
         AcceptParams, AcceptResult, Client, ErrorKind, Frame, HistoryParams, IdentityResult,
-        Method, PeersResult, RecvParams, RecvResult, Response, RoomCreateParams, RoomInviteParams,
+        Method, PeerInviteParams, PeerInviteResult, PeerRenameParams, PeerRenameResult,
+        PeersResult, RecvParams, RecvResult, Response, RoomCreateParams, RoomInviteParams,
         RoomJoinParams, RoomLeaveResult, RoomListResult, RoomNameParams, RoomResult, RoomSummary,
         SendFileParams, SendParams, SendResult, SubscribeParams,
     },
-    model::{Channel, Message, MessageKind, Nonce, PeerAlias, RoomName, Target, Timestamp},
+    model::{
+        Channel, InviteToken, Message, MessageKind, Nonce, PeerAlias, PeerRef, RoomName, Target,
+        Timestamp,
+    },
     paths::Paths,
     room::RoomTicket,
     sync::{SyncFrame, VersionVector, Watermark},
@@ -51,7 +56,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("ach-it-{}-{unique}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("atch-it-{}-{unique}-{tag}", std::process::id()));
         std::fs::create_dir_all(&path).expect("temp dir");
         Self { path }
     }
@@ -125,14 +130,90 @@ async fn identity(client: &mut Client) -> IdentityResult {
     client.call(Method::Identity, ()).await.expect("identity")
 }
 
-async fn accept(client: &mut Client, ticket: &EndpointTicket, alias: Option<&str>) {
-    let alias = alias.map(|alias| PeerAlias::parse(alias).expect("alias"));
+/// Seals a `peer_accept` envelope carrying `handshake`, as B would send it to A.
+fn handshake_message(
+    daemon: &Daemon,
+    to: atch::model::PeerId,
+    handshake: &AcceptHandshake,
+) -> atch::daemon::protocol::Envelope {
+    let body = serde_json::to_string(handshake).expect("encode handshake");
+    Draft::new(
+        daemon.identity().peer_id,
+        to,
+        Channel::Dm,
+        MessageBody {
+            kind: MessageKind::PeerAccept,
+            body,
+            blob_hash: None,
+        },
+        1,
+        Timestamp::now(),
+        Nonce::generate().unwrap(),
+    )
+    .seal(&daemon.identity().secret_key)
+}
+
+/// Connects two peers: `inviter` mints an invite, `joiner` redeems it.
+///
+/// Redemption is a round trip — the joiner trusts the inviter at once, but the
+/// inviter only trusts the joiner once its handshake lands — so wait for that
+/// before returning. Names are applied afterwards with `peer rename`, since an
+/// invite names nobody: `aliases.0` labels the joiner on the inviter's side and
+/// `aliases.1` labels the inviter on the joiner's side.
+async fn connect(inviter: &mut Client, joiner: &mut Client, aliases: (Option<&str>, Option<&str>)) {
+    let inviter_id = identity(inviter).await.peer_id;
+    let joiner_id = identity(joiner).await.peer_id;
+    let invite: PeerInviteResult = inviter
+        .call(Method::PeerInvite, PeerInviteParams { ttl_ms: 3_600_000 })
+        .await
+        .expect("invite");
+    accept(joiner, &invite.ticket).await;
+    wait_for_trusted(inviter, joiner_id).await;
+    if let Some(alias) = aliases.0 {
+        rename(inviter, joiner_id, alias).await;
+    }
+    if let Some(alias) = aliases.1 {
+        rename(joiner, inviter_id, alias).await;
+    }
+}
+
+/// Renames `peer` on `client`, addressing it by a full-id prefix.
+async fn rename(client: &mut Client, peer: atch::model::PeerId, alias: &str) {
+    let _: PeerRenameResult = client
+        .call(
+            Method::PeerRename,
+            PeerRenameParams {
+                peer: PeerRef::parse(&peer.to_string()).expect("peer ref"),
+                alias: PeerAlias::parse(alias).expect("alias"),
+            },
+        )
+        .await
+        .expect("rename");
+}
+
+/// Waits until `client` trusts `peer`.
+async fn wait_for_trusted(client: &mut Client, peer: atch::model::PeerId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let peers: PeersResult = client.call(Method::Peers, ()).await.expect("peers");
+        if peers.peers.iter().any(|known| known.id == peer) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the join handshake never made us trust {peer}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Redeems an invite ticket, trusting the inviter.
+async fn accept(client: &mut Client, ticket: &InviteTicket) {
     let _: AcceptResult = client
         .call(
             Method::Accept,
             AcceptParams {
                 ticket: ticket.clone(),
-                alias,
             },
         )
         .await
@@ -231,9 +312,8 @@ async fn a_dm_round_trip_is_delivered_exactly_once() {
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
 
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
-
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
     let sent: SendResult = ca
         .call(
             Method::Send,
@@ -272,8 +352,8 @@ async fn a_replayed_envelope_is_stored_once() {
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, None).await;
-    accept(&mut cb, &a_id.ticket, None).await;
+    connect(&mut ca, &mut cb, (None, None)).await;
+    connect(&mut cb, &mut ca, (None, None)).await;
 
     // Deliver the same content-addressed envelope twice over the real wire.
     let envelope = Draft::new(
@@ -319,8 +399,19 @@ async fn an_untrusted_peers_envelope_is_rejected() {
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
 
-    // B trusts A, but A has not accepted B.
-    accept(&mut cb, &a_id.ticket, None).await;
+    // A has invited nobody, so B holds no token A issued. B cannot redeem its
+    // way into A's trust set, and a plain message is refused outright.
+    let handshake = AcceptHandshake {
+        token: InviteToken::generate().expect("token"),
+        ticket: EndpointTicket::new(b_daemon.endpoint().addr()),
+    };
+    let forged = handshake_message(&b_daemon, a_id.peer_id, &handshake);
+
+    let outcome = deliver(b_daemon.endpoint(), &a_id.ticket, &forged).await;
+    assert!(
+        outcome.is_err(),
+        "a handshake redeeming an unknown invite must not be acknowledged"
+    );
 
     let envelope = Draft::new(
         b_id.peer_id,
@@ -347,10 +438,10 @@ async fn an_untrusted_peers_envelope_is_rejected() {
     b_daemon.shutdown().await;
 }
 
-/// Accepting a peer is one action: the accepting side greets the peer with its
-/// own ticket, so trust becomes mutual and messages flow both ways.
+/// Redeeming an invite is one action: both sides end up trusting each other, so
+/// messages flow both ways after a single `peer accept`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn accepting_a_peer_lets_us_send_to_it() {
+async fn accepting_an_invite_lets_both_sides_send() {
     let a = make_node("a").await;
     let b = make_node("b").await;
     let a_daemon = start(&a, loopback()).await;
@@ -361,15 +452,29 @@ async fn accepting_a_peer_lets_us_send_to_it() {
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
 
-    // Only A accepts B; B never runs `peer accept`.
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    // Only B mints the invite; A only redeems it. B labels A `bob`, A labels B
+    // `alice` (via `peer rename`, since the invite itself names nobody).
+    connect(&mut cb, &mut ca, (Some("bob"), Some("alice"))).await;
 
-    // A can send to B regardless: the accept handshake reaches B first.
+    // Both sides trust each other: the inviter when the handshake lands...
+    let b_peers: PeersResult = cb.call(Method::Peers, ()).await.expect("peers");
+    assert!(
+        b_peers.peers.iter().any(|peer| peer.id == a_id.peer_id),
+        "the invite handshake must add the joiner to the inviter's trusted set"
+    );
+    // ...and the joiner the moment it redeems.
+    let a_peers: PeersResult = ca.call(Method::Peers, ()).await.expect("peers");
+    assert!(
+        a_peers.peers.iter().any(|peer| peer.id == b_id.peer_id),
+        "redeeming an invite must trust the inviter"
+    );
+
+    // So A can address B by the alias it chose, without another accept.
     let sent: SendResult = ca
         .call(
             Method::Send,
             SendParams {
-                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                target: Target::Alias(PeerAlias::parse("alice").unwrap()),
                 body: "hello".into(),
             },
         )
@@ -382,19 +487,12 @@ async fn accepting_a_peer_lets_us_send_to_it() {
     assert_eq!(received[0].body, "hello");
     assert_eq!(received[0].sender_id, a_id.peer_id);
 
-    // The handshake makes the trust mutual: B now knows and trusts A.
-    let b_peers: PeersResult = cb.call(Method::Peers, ()).await.expect("peers");
-    assert!(
-        b_peers.peers.iter().any(|peer| peer.id == a_id.peer_id),
-        "the accept handshake must add us to the peer's trusted set"
-    );
-
-    // So B can send back to A as well.
+    // And B can send back to A, which it named `bob`.
     let back: SendResult = cb
         .call(
             Method::Send,
             SendParams {
-                target: Target::Ticket(Box::new(a_id.ticket.clone())),
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
                 body: "hi back".into(),
             },
         )
@@ -411,6 +509,86 @@ async fn accepting_a_peer_lets_us_send_to_it() {
     b_daemon.shutdown().await;
 }
 
+/// Renaming a peer swaps how it is addressed: the new alias resolves, the old
+/// one stops, and a peer can still be reached by its id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renaming_a_peer_swaps_its_alias() {
+    let a = make_node("a").await;
+    let b = make_node("b").await;
+    let a_daemon = start(&a, loopback()).await;
+    let b_daemon = start(&b, loopback()).await;
+
+    let mut ca = client(&a).await;
+    let mut cb = client(&b).await;
+    let b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+
+    // Rename by the current alias.
+    let renamed: PeerRenameResult = ca
+        .call(
+            Method::PeerRename,
+            PeerRenameParams {
+                peer: PeerRef::parse("@bob").unwrap(),
+                alias: PeerAlias::parse("robert").unwrap(),
+            },
+        )
+        .await
+        .expect("rename");
+    assert_eq!(renamed.peer.id, b_id.peer_id);
+    assert_eq!(
+        renamed.peer.alias,
+        Some(PeerAlias::parse("robert").unwrap())
+    );
+
+    // The new alias sends; the old one no longer resolves.
+    let sent: SendResult = ca
+        .call(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("robert").unwrap()),
+                body: "hi robert".into(),
+            },
+        )
+        .await
+        .expect("send to the new alias");
+    assert_eq!(sent.delivered_to, vec![b_id.peer_id]);
+    let received = recv_wait(&mut cb, Duration::from_secs(10)).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].body, "hi robert");
+
+    let error = ca
+        .call::<_, SendResult>(
+            Method::Send,
+            SendParams {
+                target: Target::Alias(PeerAlias::parse("bob").unwrap()),
+                body: "gone".into(),
+            },
+        )
+        .await
+        .expect_err("the old alias must not resolve");
+    assert_eq!(
+        error.as_rpc().expect("an RPC error").kind,
+        ErrorKind::UnknownPeer
+    );
+
+    // Renaming by a unique id prefix works too.
+    let prefix = &b_id.peer_id.to_string()[..8];
+    let by_id: PeerRenameResult = ca
+        .call(
+            Method::PeerRename,
+            PeerRenameParams {
+                peer: PeerRef::parse(prefix).unwrap(),
+                alias: PeerAlias::parse("bobby").unwrap(),
+            },
+        )
+        .await
+        .expect("rename by id prefix");
+    assert_eq!(by_id.peer.alias, Some(PeerAlias::parse("bobby").unwrap()));
+
+    a_daemon.shutdown().await;
+    b_daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_outbox_entry_survives_the_peer_being_down() {
     let a = make_node("a").await;
@@ -421,9 +599,9 @@ async fn an_outbox_entry_survives_the_peer_being_down() {
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let port = loopback_port(&a_id.ticket);
     let a_ticket = a_id.ticket.clone();
@@ -500,10 +678,23 @@ async fn recv_wait_streams_an_event_over_the_socket() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _a_id = identity(&mut ca).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
+    let pb: PeersResult = cb.call(Method::Peers, ()).await.unwrap();
+    let pa: PeersResult = ca.call(Method::Peers, ()).await.unwrap();
+    eprintln!(
+        "A: {:?}",
+        pa.peers.iter().map(|p| p.alias.clone()).collect::<Vec<_>>()
+    );
+    eprintln!(
+        "B: {:?}",
+        pb.peers
+            .iter()
+            .map(|p| (p.alias.clone(), p.trust))
+            .collect::<Vec<_>>()
+    );
 
     // A starts waiting before B sends anything.
     let id = ca
@@ -583,10 +774,10 @@ async fn subscribe_streams_events() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _a_id = identity(&mut ca).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     ca.send(
         Method::Subscribe,
@@ -705,9 +896,9 @@ async fn a_stale_socket_is_reclaimed_but_a_live_one_is_not() {
 // Concurrency and the CLI binary
 // ---------------------------------------------------------------------------
 
-/// The `ach` binary built alongside these tests.
+/// The `atch` binary built alongside these tests.
 fn cli_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_ach")
+    env!("CARGO_BIN_EXE_atch")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -719,8 +910,8 @@ async fn concurrent_identical_sends_are_distinct_messages() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
 
     // Every send is byte-identical except for the nonce, and they all race.
     const SENDS: usize = 40;
@@ -786,12 +977,12 @@ async fn the_cli_keeps_a_trailing_json_flag_out_of_the_stored_body() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
 
     let output = tokio::process::Command::new(cli_bin())
         .args(["msg", "send", "@bob", "hi", "there", "--json"])
-        .env("ACH_DATA_DIR", a.paths.data_dir())
+        .env("ATCH_DATA_DIR", a.paths.data_dir())
         .output()
         .await
         .expect("run the CLI");
@@ -826,7 +1017,7 @@ async fn the_cli_follow_exits_on_a_rejected_filter() {
 
     let mut child = tokio::process::Command::new(cli_bin())
         .args(["msg", "recv", "--follow", "--dm", "nobody"])
-        .env("ACH_DATA_DIR", a.paths.data_dir())
+        .env("ATCH_DATA_DIR", a.paths.data_dir())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -853,10 +1044,10 @@ async fn history_lists_and_filters_without_consuming() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _a_id = identity(&mut ca).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let sent: SendResult = ca
         .call(
@@ -933,10 +1124,10 @@ async fn the_cli_lists_messages_via_a_data_dir_override() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _a_id = identity(&mut ca).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let _: SendResult = ca
         .call(
@@ -1026,7 +1217,7 @@ async fn wait_for_room(client: &mut Client, name: &str, timeout: Duration) -> Ro
 }
 
 async fn invite(client: &mut Client, room: &str, alias: &str) {
-    let _: ach::ipc::RoomInviteResult = client
+    let _: atch::ipc::RoomInviteResult = client
         .call(
             Method::RoomInvite,
             RoomInviteParams {
@@ -1106,8 +1297,8 @@ async fn a_room_message_reaches_both_members_over_direct_sync() {
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let room = create_room(&mut ca, "general").await;
     assert_eq!(room.members, 1, "the creator is the only member so far");
@@ -1168,10 +1359,10 @@ async fn an_offline_member_catches_up_over_the_log() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
+    let _a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let _room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1225,12 +1416,10 @@ async fn a_non_member_cannot_read_the_room() {
     let mut cb = client(&b).await;
     let mut cc = client(&c).await;
     let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    let c_id = identity(&mut cc).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut ca, &c_id.ticket, Some("carol")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
-    accept(&mut cc, &a_id.ticket, Some("alice")).await;
+    let _b_id = identity(&mut cb).await;
+    let _c_id = identity(&mut cc).await;
+    connect(&mut ca, &mut cb, (Some("bob"), Some("alice"))).await;
+    connect(&mut ca, &mut cc, (Some("carol"), Some("alice"))).await;
 
     let room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1263,7 +1452,7 @@ async fn a_non_member_cannot_read_the_room() {
     // refuses a non-member.
     let connection = c_daemon
         .endpoint()
-        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .connect(a_id.ticket.clone(), atch::sync::ALPN)
         .await
         .expect("dial the sync ALPN");
     let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
@@ -1357,8 +1546,8 @@ async fn an_interior_gap_in_the_log_is_detected_and_backfilled() {
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1498,9 +1687,9 @@ async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1538,7 +1727,7 @@ async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
     // Push the forgery into A's sync responder as B (a trusted member).
     let connection = b_daemon
         .endpoint()
-        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .connect(a_id.ticket.clone(), atch::sync::ALPN)
         .await
         .expect("dial the sync ALPN");
     let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
@@ -1589,10 +1778,10 @@ async fn a_file_dm_round_trip_preserves_binary_data() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _a_id = identity(&mut ca).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let bytes = vec![0, 255, 1, 2, 0, 128];
     let attachment = Attachment {
@@ -1701,8 +1890,8 @@ async fn leaving_a_room_stops_serving_and_syncing_it() {
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1767,7 +1956,7 @@ async fn leaving_a_room_stops_serving_and_syncing_it() {
 
     let connection = a_daemon
         .endpoint()
-        .connect(b_id.ticket.clone(), ach::sync::ALPN)
+        .connect(b_id.ticket.clone(), atch::sync::ALPN)
         .await
         .expect("dial the sync ALPN");
     let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
@@ -1815,10 +2004,10 @@ async fn a_large_log_suffix_is_chunked_and_still_catches_up() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
+    let _a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let _room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1876,8 +2065,8 @@ async fn a_sync_flood_is_capped() {
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
     let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -1911,7 +2100,7 @@ async fn a_sync_flood_is_capped() {
 
     let connection = b_daemon
         .endpoint()
-        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .connect(a_id.ticket.clone(), atch::sync::ALPN)
         .await
         .expect("dial the sync ALPN");
     let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
@@ -1973,9 +2162,9 @@ async fn a_peer_with_a_gap_is_not_re_sent_the_entry_it_holds() {
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
     let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    accept(&mut ca, &b_id.ticket, Some("bob")).await;
-    accept(&mut cb, &a_id.ticket, Some("alice")).await;
+    let _b_id = identity(&mut cb).await;
+    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
+    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
     let room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
@@ -2006,7 +2195,7 @@ async fn a_peer_with_a_gap_is_not_re_sent_the_entry_it_holds() {
     );
     let connection = b_daemon
         .endpoint()
-        .connect(a_id.ticket.clone(), ach::sync::ALPN)
+        .connect(a_id.ticket.clone(), atch::sync::ALPN)
         .await
         .expect("dial the sync ALPN");
     let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");

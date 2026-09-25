@@ -1,37 +1,22 @@
-//! `ach peer accept` — trust a peer by ticket and assign an alias.
-
-use iroh_tickets::endpoint::EndpointTicket;
+//! `atch peer accept` — redeem an invite ticket.
 
 use crate::{
     cli::{CliError, connect_to, output},
+    invite::InviteTicket,
     ipc::{AcceptParams, AcceptResult, Method},
-    model::PeerAlias,
     paths::Paths,
 };
 
-/// Accepts the peer named by `ticket`, optionally under `alias`.
-pub async fn run(
-    paths: &Paths,
-    ticket: String,
-    alias: Option<String>,
-    json: bool,
-) -> Result<(), CliError> {
-    let ticket: EndpointTicket = ticket
+/// Redeems the invite named by `ticket`, trusting the inviter.
+pub async fn run(paths: &Paths, ticket: String, json: bool) -> Result<(), CliError> {
+    let ticket: InviteTicket = ticket
         .parse()
-        .map_err(|error| CliError::Usage(format!("invalid endpoint ticket: {error}")))?;
-    let alias = match alias {
-        Some(alias) => Some(
-            PeerAlias::parse(&alias)
-                .map_err(|error| CliError::Usage(format!("invalid alias: {error}")))?,
-        ),
-        None => None,
-    };
+        .map_err(|error| CliError::Usage(format!("invalid invite ticket: {error}")))?;
 
     let mut client = connect_to(paths).await?;
-    let bar = output::spinner("accepting the peer");
-    let result: Result<AcceptResult, _> = client
-        .call(Method::Accept, AcceptParams { ticket, alias })
-        .await;
+    let bar = output::spinner("accepting the invite");
+    let result: Result<AcceptResult, _> =
+        client.call(Method::Accept, AcceptParams { ticket }).await;
     bar.finish_and_clear();
     let result = result?;
 
@@ -39,8 +24,5 @@ pub async fn run(
         return output::print_json(&result);
     }
     println!("accepted {}", result.peer.id);
-    if let Some(alias) = &result.peer.alias {
-        println!("alias: {alias}");
-    }
     Ok(())
 }

@@ -1,15 +1,15 @@
 //! Resolved on-disk locations for the daemon.
 //!
-//! The base directory is `ACH_DATA_DIR` when set, otherwise the platform data
-//! directory from the [`directories`] crate (`~/.local/share/ach` on Linux,
-//! `~/Library/Application Support/ach` on macOS).
+//! The base directory is `ATCH_DATA_DIR` when set, otherwise the platform data
+//! directory from the [`directories`] crate (`~/.local/share/atch` on Linux,
+//! `~/Library/Application Support/atch` on macOS).
 //!
 //! The Unix socket lives inside the data directory rather than in an
 //! `XDG_RUNTIME_DIR`, because macOS has no such directory. That makes the
 //! socket path length a real constraint: `sockaddr_un.sun_path` is 104 bytes on
 //! macOS and 108 on Linux, *including* the terminating NUL, so the usable limit
 //! is [`MAX_SOCKET_PATH`]. [`Paths::with_data_dir`] rejects a base that would
-//! exceed it, and `ACH_DATA_DIR` is the escape hatch.
+//! exceed it, and `ATCH_DATA_DIR` is the escape hatch.
 
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -21,7 +21,7 @@ use std::{
 use directories::ProjectDirs;
 
 /// Environment variable that overrides the data directory.
-pub const DATA_DIR_ENV: &str = "ACH_DATA_DIR";
+pub const DATA_DIR_ENV: &str = "ATCH_DATA_DIR";
 
 /// Longest socket path we allow, in bytes.
 ///
@@ -29,7 +29,7 @@ pub const DATA_DIR_ENV: &str = "ACH_DATA_DIR";
 /// NUL, so 103 is the largest usable path.
 pub const MAX_SOCKET_PATH: usize = 103;
 
-const DB_NAME: &str = "ach.db";
+const DB_NAME: &str = "atch.db";
 const SOCKET_NAME: &str = "daemon.sock";
 const PID_NAME: &str = "daemon.pid";
 const PORT_NAME: &str = "endpoint.port";
@@ -53,7 +53,7 @@ impl Paths {
         match std::env::var_os(DATA_DIR_ENV) {
             Some(base) => Self::with_data_dir(base),
             None => {
-                let dirs = ProjectDirs::from("", "", "ach").ok_or(PathError::NoDataDir)?;
+                let dirs = ProjectDirs::from("", "", "atch").ok_or(PathError::NoDataDir)?;
                 Self::with_data_dir(dirs.data_dir())
             }
         }
@@ -101,7 +101,7 @@ impl Paths {
     }
 
     /// The file recording the endpoint's UDP port, so the ticket printed by
-    /// `ach init` still points at the daemon once it starts.
+    /// `atch init` still points at the daemon once it starts.
     pub fn port_file(&self) -> &Path {
         &self.port_file
     }
@@ -187,7 +187,7 @@ mod tests {
         let tmp = TempDir::new("paths-nested").unwrap();
         let paths = Paths::with_data_dir(tmp.path()).unwrap();
         assert_eq!(paths.data_dir(), tmp.path());
-        assert_eq!(paths.db_file(), tmp.join("ach.db"));
+        assert_eq!(paths.db_file(), tmp.join("atch.db"));
         assert_eq!(paths.socket_file(), tmp.join("daemon.sock"));
         assert_eq!(paths.pid_file(), tmp.join("daemon.pid"));
         assert_eq!(paths.port_file(), tmp.join("endpoint.port"));

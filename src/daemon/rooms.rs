@@ -678,7 +678,7 @@ impl Rooms {
     }
 }
 
-/// The `ach/log/0` handler: gates on trust, then serves one sync exchange.
+/// The `atch/log/0` handler: gates on trust, then serves one sync exchange.
 #[derive(Debug)]
 pub struct SyncHandler {
     rooms: Arc<Rooms>,

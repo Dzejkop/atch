@@ -2,7 +2,7 @@
 //!
 //! A [`RoomTicket`] carries the room id, its name and the inviter's endpoint
 //! address. It is share-worthy but not secret: anyone who sees its string form
-//! can reach the inviter, so send it over an authenticated channel (`ach room
+//! can reach the inviter, so send it over an authenticated channel (`atch room
 //! invite` ships it in a signed DM) rather than pasting it somewhere public.
 //!
 //! The string form is the ecosystem ticket format — the `room` kind prefix
@@ -15,7 +15,10 @@ use std::{fmt, str::FromStr};
 use iroh_tickets::{ParseError, Ticket, endpoint::EndpointTicket};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::model::{PeerId, RoomId, RoomName};
+use crate::{
+    model::{PeerId, RoomId, RoomName},
+    ticket::Reader,
+};
 
 /// The ticket format version this build writes and accepts.
 const VERSION: u8 = 2;
@@ -127,62 +130,6 @@ impl<'de> Deserialize<'de> for RoomTicket {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         raw.parse().map_err(serde::de::Error::custom)
-    }
-}
-
-/// A bounds-checked byte reader; every field of the ticket is length-checked so
-/// a hostile ticket cannot panic the parser.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8], ParseError> {
-        let end = self
-            .offset
-            .checked_add(len)
-            .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| ParseError::verification_failed("room ticket is truncated"))?;
-        let slice = &self.bytes[self.offset..end];
-        self.offset = end;
-        Ok(slice)
-    }
-
-    fn finish(self) -> Result<(), ParseError> {
-        if self.offset == self.bytes.len() {
-            Ok(())
-        } else {
-            Err(ParseError::verification_failed(
-                "room ticket has trailing data",
-            ))
-        }
-    }
-
-    fn byte(&mut self) -> Result<u8, ParseError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn array32(&mut self) -> Result<[u8; 32], ParseError> {
-        let mut array = [0u8; 32];
-        array.copy_from_slice(self.take(32)?);
-        Ok(array)
-    }
-
-    fn u16(&mut self) -> Result<u16, ParseError> {
-        let mut raw = [0u8; 2];
-        raw.copy_from_slice(self.take(2)?);
-        Ok(u16::from_be_bytes(raw))
-    }
-
-    fn u32(&mut self) -> Result<u32, ParseError> {
-        let mut raw = [0u8; 4];
-        raw.copy_from_slice(self.take(4)?);
-        Ok(u32::from_be_bytes(raw))
     }
 }
 

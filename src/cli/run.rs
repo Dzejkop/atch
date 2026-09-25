@@ -1,4 +1,4 @@
-//! `ach daemon run` and the hidden `__daemon` — the daemon in the foreground.
+//! `atch daemon run` and the hidden `__daemon` — the daemon in the foreground.
 
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -15,7 +15,7 @@ pub async fn run(paths: &Paths, json: bool) -> Result<(), CliError> {
     run_foreground(paths, json).await
 }
 
-/// The detached child `ach daemon start` re-execs: same as [`run`], after a
+/// The detached child `atch daemon start` re-execs: same as [`run`], after a
 /// `setsid`.
 pub async fn run_daemon(paths: &Paths, json: bool) -> Result<(), CliError> {
     // Best effort: the child is not a process-group leader, so this normally
@@ -39,7 +39,7 @@ pub async fn run_foreground(paths: &Paths, json: bool) -> Result<(), CliError> {
 
     if !json {
         // stdout is reserved for payloads, so the startup line goes to stderr.
-        eprintln!("ach daemon running; peer id {}", daemon.local_peer());
+        eprintln!("atch daemon running; peer id {}", daemon.local_peer());
     }
 
     wait_for_stop(&daemon).await;
@@ -66,7 +66,7 @@ async fn wait_for_stop(daemon: &Daemon) {
 
 fn init_tracing() {
     let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("ach=info,warn"));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("atch=info,warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

@@ -1,4 +1,4 @@
-//! `ach status` — identity, ticket, peer count and daemon state.
+//! `atch status` — identity, ticket, peer count and daemon state.
 
 use crate::{
     cli::{CliError, connect_to, output},
@@ -21,7 +21,7 @@ pub async fn run(paths: &Paths, json: bool) -> Result<(), CliError> {
 /// Reads identity and counters directly from the database.
 async fn offline_status(paths: &Paths) -> Result<StatusResult, CliError> {
     if !paths.db_file().exists() {
-        return Err(CliError::message("no identity yet; run `ach init` first"));
+        return Err(CliError::message("no identity yet; run `atch init` first"));
     }
     let db = Db::open(paths.db_file()).await?;
     let identity = db.require_identity().await?;

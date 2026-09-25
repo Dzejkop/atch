@@ -25,7 +25,7 @@ impl TempDir {
     /// directory and macOS caps a Unix socket path at 103 bytes.
     pub(crate) fn new(tag: &str) -> std::io::Result<Self> {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("ach-{}-{unique}-{tag}", process::id()));
+        let path = std::env::temp_dir().join(format!("atch-{}-{unique}-{tag}", process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }

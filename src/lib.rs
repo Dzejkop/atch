@@ -1,4 +1,4 @@
-//! Foundation for the `ach` agent messaging daemon.
+//! Foundation for the `atch` agent messaging daemon.
 //!
 //! This crate holds the pieces shared by the daemon, the CLI and the tests: the
 //! domain model ([`model`]), the resolved on-disk locations ([`paths`]), the
@@ -15,11 +15,13 @@ pub mod bus;
 pub mod cli;
 pub mod daemon;
 pub mod db;
+pub mod invite;
 pub mod ipc;
 pub mod model;
 pub mod paths;
 pub mod room;
 pub mod sync;
+pub mod ticket;
 
 #[cfg(test)]
 pub(crate) mod testutil;

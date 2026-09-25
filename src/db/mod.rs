@@ -16,6 +16,7 @@ use rusqlite_migration::{M, Migrations};
 use tokio::sync::{mpsc, oneshot};
 
 pub mod identity;
+pub mod invites;
 pub mod messages;
 pub mod outbox;
 pub mod peers;
@@ -28,7 +29,7 @@ pub type DbResult<T> = Result<T, DbError>;
 const JOB_QUEUE: usize = 64;
 
 /// Every table the schema creates, for the smoke test and for documentation.
-pub const TABLES: [&str; 9] = [
+pub const TABLES: [&str; 10] = [
     "identity",
     "peers",
     "rooms",
@@ -38,6 +39,7 @@ pub const TABLES: [&str; 9] = [
     "outbox",
     "read_cursor",
     "events",
+    "invites",
 ];
 
 /// The initial migration: the complete §5.4 data model.
@@ -114,11 +116,21 @@ CREATE TABLE events (
     created_at INTEGER NOT NULL,
     payload    TEXT NOT NULL
 );
+
+CREATE TABLE invites (
+    token      TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX invites_expiry ON invites(expires_at);
 "#;
 
 /// The reverse of [`SCHEMA`], so migrations can be applied and rolled back in
 /// tests and during development.
 const SCHEMA_DOWN: &str = r#"
+DROP INDEX invites_expiry;
+DROP TABLE invites;
 DROP TABLE events;
 DROP TABLE read_cursor;
 DROP INDEX outbox_due;
@@ -181,7 +193,7 @@ impl Db {
         let (tx, mut rx) = mpsc::channel::<Job>(JOB_QUEUE);
 
         let worker = thread::Builder::new()
-            .name("ach-db".to_owned())
+            .name("atch-db".to_owned())
             .spawn(move || {
                 let mut conn = match open_connection(&path) {
                     Ok(conn) => conn,
@@ -298,7 +310,7 @@ pub enum DbError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// No identity has been created yet.
-    #[error("no identity has been initialised; run `ach init` first")]
+    #[error("no identity has been initialised; run `atch init` first")]
     NoIdentity,
     /// An internal invariant was violated; this is a bug.
     #[error("internal storage invariant violated: {0}")]
@@ -345,7 +357,7 @@ mod tests {
     #[tokio::test]
     async fn migrations_apply_from_empty_and_are_idempotent() {
         let tmp = TempDir::new("db-migrate").unwrap();
-        let path = tmp.join("ach.db");
+        let path = tmp.join("atch.db");
 
         let db = Db::open(&path).await.unwrap();
         db.shutdown().await;
@@ -358,7 +370,7 @@ mod tests {
     #[tokio::test]
     async fn the_schema_contains_every_table() {
         let tmp = TempDir::new("db-tables").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
         let names = db
             .call(|conn| {
                 let mut stmt = conn.prepare(
@@ -386,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn migrations_can_be_rolled_back() {
         let tmp = TempDir::new("db-down").unwrap();
-        let path = tmp.join("ach.db");
+        let path = tmp.join("atch.db");
         let mut conn = Connection::open(&path).unwrap();
         let migrations = migrations();
 
@@ -405,7 +417,7 @@ mod tests {
     #[tokio::test]
     async fn opening_a_missing_directory_fails() {
         let tmp = TempDir::new("db-missing").unwrap();
-        let result = Db::open(tmp.join("no-such-dir/ach.db")).await;
+        let result = Db::open(tmp.join("no-such-dir/atch.db")).await;
         assert!(matches!(result, Err(DbError::Sqlite(_))));
     }
 
@@ -415,7 +427,7 @@ mod tests {
         use iroh::{SecretKey, Signature};
 
         let tmp = TempDir::new("db-tx").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let me = PeerId::from_public_key(SecretKey::generate().public());
         let missing = PeerId::from_public_key(SecretKey::generate().public());

@@ -1,4 +1,4 @@
-//! `ach msg broadcast` — DM every trusted peer.
+//! `atch msg broadcast` — DM every trusted peer.
 
 use crate::{
     attachment::Attachment,

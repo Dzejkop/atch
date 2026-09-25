@@ -1,4 +1,4 @@
-//! The `ach/dm/0` wire envelope: canonical byte encoding, content-addressed id,
+//! The `atch/dm/0` wire envelope: canonical byte encoding, content-addressed id,
 //! signing and verification.
 //!
 //! One length-delimited JSON envelope travels per bi-directional stream, with a
@@ -28,14 +28,14 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Channel, Message, MessageId, MessageKind, Nonce, PeerId, Timestamp};
 
 /// The ALPN these envelopes are exchanged under.
-pub const ALPN: &[u8] = b"ach/dm/0";
+pub const ALPN: &[u8] = b"atch/dm/0";
 
 /// The protocol version written into `v`.
 pub const VERSION: u8 = 1;
 
 /// Domain separation tag mixed into the canonical encoding so that a signature
 /// produced here cannot be replayed in a different protocol's context.
-const DOMAIN: &[u8] = b"ach/dm/0";
+const DOMAIN: &[u8] = b"atch/dm/0";
 
 /// The message payload, `{"kind":"text","body":"…"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

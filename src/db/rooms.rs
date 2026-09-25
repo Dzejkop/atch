@@ -304,7 +304,7 @@ mod tests {
     #[tokio::test]
     async fn rooms_and_membership_round_trip() {
         let tmp = TempDir::new("db-rooms").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let name = RoomName::parse("general").unwrap();
         let room = Room {

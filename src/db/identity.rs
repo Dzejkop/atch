@@ -32,7 +32,7 @@ pub fn get(conn: &Connection) -> DbResult<Option<Identity>> {
     }
 }
 
-/// Reads the identity, or fails if `ach init` has not run.
+/// Reads the identity, or fails if `atch init` has not run.
 pub fn require(conn: &Connection) -> DbResult<Identity> {
     get(conn)?.ok_or(DbError::NoIdentity)
 }
@@ -97,7 +97,7 @@ impl Db {
         self.call(|conn| get(conn)).await
     }
 
-    /// Reads this node's identity, failing if `ach init` has not run.
+    /// Reads this node's identity, failing if `atch init` has not run.
     pub async fn require_identity(&self) -> DbResult<Identity> {
         self.call(|conn| require(conn)).await
     }
@@ -122,7 +122,7 @@ mod tests {
     #[tokio::test]
     async fn identity_is_created_once_and_then_reused() {
         let tmp = TempDir::new("db-identity").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         assert!(db.identity().await.unwrap().is_none());
         assert!(matches!(

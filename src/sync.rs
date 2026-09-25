@@ -1,5 +1,5 @@
 //! The room log sync protocol: a per-room version vector, the frames exchanged
-//! over `ach/log/0`, and the pure watermark arithmetic.
+//! over `atch/log/0`, and the pure watermark arithmetic.
 //!
 //! # Anti-entropy
 //!
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Message, PeerId, RoomId};
 
 /// The ALPN the log sync speaks.
-pub const ALPN: &[u8] = b"ach/log/0";
+pub const ALPN: &[u8] = b"atch/log/0";
 
 /// The sync frame version.
 pub const VERSION: u8 = 1;
@@ -65,7 +65,7 @@ impl VersionVector {
     }
 }
 
-/// One frame of the `ach/log/0` exchange, one length-delimited JSON object per
+/// One frame of the `atch/log/0` exchange, one length-delimited JSON object per
 /// bi-stream write, matching the DM framing style.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

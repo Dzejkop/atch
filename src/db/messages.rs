@@ -1,4 +1,4 @@
-//! The `messages` table and the `read_cursor` that tracks what `ach msg recv` has
+//! The `messages` table and the `read_cursor` that tracks what `atch msg recv` has
 //! already delivered.
 //!
 //! `seq` is assigned per [`ChannelKey`] by this module, never by the caller, so
@@ -170,7 +170,7 @@ pub fn list_unread(
 /// Lists unread messages across every channel, oldest first, excluding messages
 /// authored by `local`.
 ///
-/// This is what `ach msg recv` with no channel filter drains: a message counts as
+/// This is what `atch msg recv` with no channel filter drains: a message counts as
 /// unread when its per-channel `seq` is past that channel's read cursor. The
 /// channel is reconstructed from the row, so a DM the caller did not know about
 /// is still accounted for.
@@ -496,7 +496,7 @@ mod tests {
     #[tokio::test]
     async fn insert_if_absent_is_idempotent_on_the_content_hash() {
         let tmp = TempDir::new("db-messages-idem").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let me = peer();
         let bob = peer();
@@ -520,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn message_rejects_null_body_from_the_database() {
         let tmp = TempDir::new("db-messages-null-body").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
         let me = peer();
         let bob = peer();
         let msg = message(bob, Some(me), "hello");
@@ -550,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn unread_excludes_own_messages_and_advances_with_the_cursor() {
         let tmp = TempDir::new("db-messages-cursor").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let me = peer();
         let bob = peer();
@@ -588,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn list_channel_keeps_own_messages_and_the_newest_limit() {
         let tmp = TempDir::new("db-messages-list").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let me = peer();
         let bob = peer();
@@ -630,7 +630,7 @@ mod tests {
     #[tokio::test]
     async fn unread_any_spans_channels_and_respects_each_cursor() {
         let tmp = TempDir::new("db-messages-any").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let me = peer();
         let bob = peer();
@@ -673,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn max_lamport_tracks_the_highest_stored_counter() {
         let tmp = TempDir::new("db-messages-lamport").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
         let me = peer();
         let bob = peer();
         let channel = ChannelKey::dm(me, bob);
@@ -689,7 +689,7 @@ mod tests {
     #[tokio::test]
     async fn channels_keep_separate_cursors() {
         let tmp = TempDir::new("db-messages-channels").unwrap();
-        let db = Db::open(tmp.join("ach.db")).await.unwrap();
+        let db = Db::open(tmp.join("atch.db")).await.unwrap();
 
         let me = peer();
         let bob = peer();
