@@ -9,7 +9,7 @@ use tokio::time::{Instant, sleep};
 
 use super::{CliError, Exit, NetArgs};
 use crate::home::Home;
-use crate::node::Identity;
+use crate::identity::Identity;
 use crate::rpc::Client;
 
 /// How long to wait for a daemon to come up (including waiting for another CLI starting it).

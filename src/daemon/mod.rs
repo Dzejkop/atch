@@ -4,12 +4,17 @@
 //! Exactly one daemon runs per data dir, enforced with an exclusive lock on `daemon.lock`
 //! (released by the OS even if the process dies). Work is split into:
 //!
-//! - `events`: turns [`NodeEvent`]s into database state (then acks them) and handles room
-//!   lifecycle events;
-//! - `admission`: invites, knocks and key bundles: who gets added to our rooms;
+//! - `events`: dispatches [`NodeEvent`]s (then acks them) and handles room lifecycle changes;
+//! - `receive`: applies room operations: membership, and decrypting messages;
+//! - `send`: encrypting and publishing our own messages;
+//! - `admission`: invites and knocks: who gets added to rooms we own;
 //! - `files`: reassembling files from their parts;
 //! - `handlers`: answers RPC requests;
 //! - this module: startup, the socket server, connection handling and the event loop.
+//!
+//! The Olm account (`olm`) doubles as the lock that serializes every change to Olm sessions:
+//! receiving a message, sealing ours (until it is published) and membership changes (which
+//! drop sessions) all hold it, so sessions are loaded, advanced and stored one at a time.
 //!
 //! Node events are applied strictly one at a time. If applying one keeps failing (the database
 //! is unwritable, the disk is full), the daemon stops instead of skipping it: p2panda's
@@ -22,26 +27,33 @@ mod errors;
 mod events;
 mod files;
 mod handlers;
+mod receive;
+mod send;
 
-use std::collections::HashSet;
+#[cfg(test)]
+mod receive_tests;
+
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tracing::{error, info, warn};
 
+use crate::crypto::{self, CryptoError};
 use crate::home::{Home, HomeError};
-use crate::ids::MemberId;
+use crate::identity::{Identity, IdentityError};
+use crate::ids::{MemberId, RoomId};
 use crate::model::Event;
-use crate::node::{Identity, IdentityError, NetworkConfig, Node, NodeError, NodeEvent};
+use crate::node::{NetworkConfig, Node, NodeError, NodeEvent};
 use crate::rpc::{self, ErrorKind, Request, Response, RpcError};
 use crate::store::{Store, StoreError};
 
@@ -71,6 +83,8 @@ pub enum DaemonError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Node(#[from] NodeError),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
     #[error("{context}: {source}")]
     Io {
         context: &'static str,
@@ -87,6 +101,14 @@ struct Daemon {
     node: Node,
     network: NetworkConfig,
     identity: Mutex<Identity>,
+    /// Our Olm account; holding it serializes all session changes (see the module docs).
+    olm: tokio::sync::Mutex<crypto::Account>,
+    /// When we last nudged a peer whose messages we could not decrypt, per room.
+    nudged: Mutex<HashMap<(RoomId, MemberId), Instant>>,
+    /// Bumped after every processed room operation (handlers wait for their own).
+    progress: watch::Sender<()>,
+    /// Wakes the task that announces our name where it has not been announced yet.
+    announce: Notify,
     /// Fan-out of [`Event`]s to subscribers and internal waiters (`recv`, `room join`).
     events: broadcast::Sender<Event>,
     shutdown: watch::Sender<bool>,
@@ -112,33 +134,32 @@ pub async fn run(home: Home, network: NetworkConfig) -> Result<(), DaemonError> 
     let identity = Identity::load(&home.identity_file())?
         .ok_or_else(|| DaemonError::NotInitialized(home.root().to_owned()))?;
     let store = Store::open(&home.atch_db(), identity.id()).await?;
-    let (node, node_events) = Node::spawn(&identity, &home.p2panda_db(), &network).await?;
+    let olm = crypto::Account::load(identity.olm())?;
+    let (node, node_events) =
+        Node::spawn(identity.node_key(), &home.p2panda_db(), &network).await?;
     let listener = bind(&home)?;
     info!(id = %identity.id(), home = %home.root().display(), "daemon started");
 
-    let (events, _) = broadcast::channel(1024);
-    let (shutdown, _) = watch::channel(false);
-    let daemon = Arc::new(Daemon {
-        home: home.clone(),
+    let daemon = Arc::new(Daemon::new(
+        home.clone(),
         store,
         node,
         network,
-        identity: Mutex::new(identity),
-        events,
-        shutdown,
-        fatal: Mutex::new(None),
-        lifecycle: tokio::sync::Mutex::new(()),
-        sync: Mutex::new(SyncStats::default()),
-    });
+        identity,
+        olm,
+    ));
 
     let processor = tokio::spawn(daemon.clone().process_node_events(node_events));
     daemon.open_rooms().await?;
-    daemon.listen_for_live_invites().await?;
+    daemon.listen_for_unexpired_invites().await?;
+    daemon.resume().await;
     let maintenance = tokio::spawn(daemon.clone().maintenance());
+    let announcer = tokio::spawn(daemon.clone().announcer());
     daemon.serve(listener).await;
 
     processor.abort();
     maintenance.abort();
+    announcer.abort();
     let _ = fs::remove_file(home.socket());
     let fatal = daemon
         .fatal
@@ -192,6 +213,32 @@ fn bind(home: &Home) -> Result<UnixListener, DaemonError> {
 }
 
 impl Daemon {
+    fn new(
+        home: Home,
+        store: Store,
+        node: Node,
+        network: NetworkConfig,
+        identity: Identity,
+        olm: crypto::Account,
+    ) -> Self {
+        Daemon {
+            home,
+            store,
+            node,
+            network,
+            identity: Mutex::new(identity),
+            olm: tokio::sync::Mutex::new(olm),
+            nudged: Mutex::new(HashMap::new()),
+            progress: watch::channel(()).0,
+            announce: Notify::new(),
+            events: broadcast::channel(1024).0,
+            shutdown: watch::channel(false).0,
+            fatal: Mutex::new(None),
+            lifecycle: tokio::sync::Mutex::new(()),
+            sync: Mutex::new(SyncStats::default()),
+        }
+    }
+
     fn me(&self) -> MemberId {
         self.store.me()
     }
@@ -345,7 +392,7 @@ impl Daemon {
         let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
         loop {
             tick.tick().await;
-            if let Err(err) = self.stop_listening_on_dead_invites().await {
+            if let Err(err) = self.stop_listening_on_expired_invites().await {
                 warn!("invite maintenance failed: {err}");
             }
             if let Err(err) = self.expire_incomplete_files().await {

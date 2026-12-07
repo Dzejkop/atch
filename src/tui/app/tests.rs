@@ -17,7 +17,7 @@ pub(crate) fn room(n: u8, name: &str) -> Room {
         id: RoomId::from_bytes(id_bytes(n)),
         name: name.into(),
         state: RoomState::Joined,
-        access: Some(Access::Manage),
+        access: Some(Access::Owner),
         members: 2,
         unread: 7,
     }

@@ -1,4 +1,6 @@
 //! Knock streams: plain (signed, unencrypted) p2panda topic streams on an invite's knock topic.
+//! A knock carries the joiner's public encryption keys, so its signature binds them to the
+//! joiner's member id.
 //!
 //! An inviter *listens* on the topics of its live invites and forwards every knock as a
 //! [`NodeEvent::Knock`]; p2panda's discovery only brings together nodes that know a topic, and
@@ -7,7 +9,7 @@
 //! inviter whenever both are online; it ignores what others publish there.
 
 use futures::StreamExt;
-use p2panda::Topic;
+use p2panda::operation::LogId;
 use p2panda::streams::{StreamEvent, StreamPublisher, StreamSubscription};
 use serde_bytes::ByteArray;
 use tokio::sync::mpsc::UnboundedSender;
@@ -16,7 +18,7 @@ use tracing::{debug, warn};
 
 use crate::ids::{InviteId, RoomId};
 use crate::node::{Ack, AckInner, NodeError, NodeEvent, convert, p2panda_err};
-use crate::wire::Knock;
+use crate::wire::{Knock, MemberKeys};
 
 /// What we do on a knock topic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +44,7 @@ impl KnockSlot {
         events: UnboundedSender<NodeEvent>,
     ) -> Result<Self, NodeError> {
         let (publisher, subscription) = node
-            .stream::<Knock>(Topic::from(*invite.as_bytes()))
+            .stream::<Knock>(convert::knock_topic(invite))
             .await
             .map_err(p2panda_err)?;
         let task = tokio::spawn(drain(invite, role, subscription, events));
@@ -53,11 +55,12 @@ impl KnockSlot {
         })
     }
 
-    /// Publishes a knock for `room` and waits until it is stored locally (it reaches the
-    /// inviter whenever the two nodes sync this topic).
-    pub async fn knock(&self, room: RoomId) -> Result<(), NodeError> {
+    /// Publishes a knock for `room` with our `keys` and waits until it is stored locally (it
+    /// reaches the inviter whenever the two nodes sync this topic).
+    pub async fn knock(&self, room: RoomId, keys: MemberKeys) -> Result<(), NodeError> {
         let knock = Knock {
             room: ByteArray::new(*room.as_bytes()),
+            keys,
         };
         let event = self
             .publisher
@@ -88,22 +91,27 @@ async fn drain(
     mut subscription: StreamSubscription<Knock>,
     events: UnboundedSender<NodeEvent>,
 ) {
+    let log = LogId::from_topic(convert::knock_topic(invite));
     while let Some(event) = subscription.next().await {
         match event {
             StreamEvent::Processed { operation, .. } => {
-                let plain = !operation.processed().header().extensions.is_space();
-                if role == Role::Listen && plain {
+                let ours = operation.processed().header().extensions.log_id() == log;
+                if role == Role::Listen && ours {
+                    let knock = operation.message();
                     let event = NodeEvent::Knock {
                         invite,
                         member: convert::member_from_key(operation.author()),
-                        room: RoomId::from_bytes(operation.message().room.into_array()),
+                        room: RoomId::from_bytes(knock.room.into_array()),
+                        keys: knock.keys,
+                        sent_at_ms: operation.timestamp() / 1000,
                         ack: Ack(AckInner::Knock(Box::new(operation))),
                     };
                     if events.send(event).is_err() {
                         break;
                     }
                 } else if let Err(err) = operation.ack().await {
-                    // Our own knock, or a fellow joiner's: nothing to do with it.
+                    // Our own knock, a fellow joiner's, or one re-sent from another topic: nothing
+                    // to do with it.
                     warn!(invite = %invite.short(), "ack failed: {err}");
                 }
             }

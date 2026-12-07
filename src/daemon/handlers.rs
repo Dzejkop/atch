@@ -11,8 +11,7 @@ use tokio::time::Instant;
 
 use super::Daemon;
 use super::errors::{internal, invalid, not_permitted};
-use super::files::Finished;
-use crate::files;
+use super::files::file_info;
 use crate::ids::{MessageId, RoomId};
 use crate::invite::InviteCode;
 use crate::model::{
@@ -22,7 +21,8 @@ use crate::model::{
 use crate::resolve::{Candidate, resolve};
 use crate::rpc::{ErrorKind, FileSaved, Request, RoomCreated, RpcError};
 use crate::store::{NewMessage, RoomRow, now_ms};
-use crate::wire::Wire;
+use crate::wire::{RoomOp, Wire};
+use crate::{crypto, files, wire};
 
 /// Lifetime and uses of the invite minted together with a new room.
 const CREATE_INVITE_TTL: Duration = Duration::from_secs(3600);
@@ -123,14 +123,11 @@ impl Daemon {
                 .save(&self.home.identity_file())
                 .map_err(|err| internal(err.to_string()))?;
         }
-        for row in self.store.room_rows().await? {
-            if row.state == RoomState::Joined {
-                self.announce(row.id).await?;
-            }
-        }
-        Ok(())
+        Ok(self.announce_rooms().await?)
     }
 
+    /// Creates a room we own: publishes its `Create` (making us its first member), then mints
+    /// an invite.
     async fn room_create(&self, name: &str) -> Result<RoomCreated, RpcError> {
         let name = clean_name(name)
             .ok_or_else(|| invalid("invalid room name (empty, or looks like a hex id)"))?;
@@ -143,12 +140,20 @@ impl Daemon {
         {
             return Err(invalid(format!("a room named `{name}` already exists")));
         }
-        let id = self.node.create_room().await?;
-        let row = self.store.insert_room(id, &name, RoomState::Joined).await?;
+        let nonce = crypto::random_id()?;
+        let id = RoomId::derive(self.me(), &nonce);
         self.store
-            .apply_members(id, &[(self.me(), crate::model::Access::Manage)])
+            .insert_room(id, &name, self.me(), nonce, RoomState::Joined)
             .await?;
-        self.announce(id).await?;
+        self.node.open_room(id).await?;
+        let keys = self.olm.lock().await.keys();
+        self.publish_membership(id, RoomOp::Create { keys }, true)
+            .await?;
+        let row = self
+            .store
+            .room(id)
+            .await?
+            .ok_or_else(|| internal("created room vanished"))?;
         let invite = self
             .mint_invite(&row, CREATE_INVITE_TTL, CREATE_INVITE_USES)
             .await?;
@@ -162,7 +167,7 @@ impl Daemon {
     /// we left or were removed from, too (a removed member needs a manual `room admit`).
     async fn room_join(&self, code: &str, timeout_ms: Option<u64>) -> Result<Room, RpcError> {
         let invite = InviteCode::decode(code)?;
-        let id = invite.room;
+        let id = invite.room();
         // Subscribe before opening so the admission event cannot slip past us.
         let mut events = self.events.subscribe();
         let name = {
@@ -173,7 +178,7 @@ impl Daemon {
                 None => {
                     let name = clean_name(&invite.name).unwrap_or_else(|| id.short());
                     self.store
-                        .insert_room(id, &name, RoomState::Joining)
+                        .insert_room(id, &name, invite.owner, invite.nonce, RoomState::Joining)
                         .await?
                 }
             };
@@ -188,7 +193,8 @@ impl Daemon {
                 self.node.add_bootstraps(&invite.peers, relay).await?;
             }
             self.node.open_room(id).await?;
-            self.node.knock(invite.secret.id(), id).await?;
+            let keys = self.olm.lock().await.keys();
+            self.node.knock(invite.secret.id(), id, keys).await?;
             row.name
         };
 
@@ -221,22 +227,41 @@ impl Daemon {
         Ok(self.store.members(row.id, &[state]).await?)
     }
 
+    /// Adds someone who knocked (on any invite, even a used-up or expired one), was removed, or
+    /// left. Owner only.
     async fn room_admit(&self, room: &str, member: &str) -> Result<MemberRef, RpcError> {
-        let row = self.resolve_room(room).await?;
+        let row = self.resolve_owned_room(room).await?;
         let candidates = self
             .store
-            .members(row.id, &[MemberState::Pending, MemberState::Removed])
+            .members(
+                row.id,
+                &[
+                    MemberState::Pending,
+                    MemberState::Removed,
+                    MemberState::Left,
+                ],
+            )
             .await?;
         let member = resolve_member(member, candidates)?;
-        self.node.add_member(row.id, member.id).await?;
+        let keys = self
+            .store
+            .member_keys(row.id, member.id)
+            .await?
+            .ok_or_else(|| invalid("no keys known for this member; it has to knock first"))?;
+        let add = RoomOp::Add {
+            member: ByteArray::new(*member.id.as_bytes()),
+            keys,
+        };
+        self.publish_membership(row.id, add, true).await?;
         Ok(MemberRef {
             id: member.id,
             name: member.name,
         })
     }
 
+    /// Removes a member. Owner only.
     async fn room_remove(&self, room: &str, member: &str) -> Result<MemberRef, RpcError> {
-        let row = self.resolve_room(room).await?;
+        let row = self.resolve_owned_room(room).await?;
         let candidates = self
             .store
             .members(row.id, &[MemberState::Member])
@@ -245,31 +270,25 @@ impl Daemon {
             .filter(|m| !m.me)
             .collect();
         let member = resolve_member(member, candidates)?;
-        self.node.remove_member(row.id, member.id).await?;
+        let remove = RoomOp::Remove {
+            member: ByteArray::new(*member.id.as_bytes()),
+        };
+        self.publish_membership(row.id, remove, true).await?;
         Ok(MemberRef {
             id: member.id,
             name: member.name,
         })
     }
 
+    /// Leaves the room: publishes a `Leave` if we are a member (so the others stop encrypting
+    /// to us), and stops syncing it either way.
     async fn room_leave(&self, room: &str) -> Result<Room, RpcError> {
         let id = self.resolve_room(room).await?.id;
-        {
-            let _lifecycle = self.lifecycle.lock().await;
-            let row = self
-                .store
-                .room(id)
-                .await?
-                .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "room not found"))?;
-            self.node.close_room(row.id).await;
-            if let Some(invite) = row.join_invite {
-                self.node.stop_knocking(invite).await;
-                self.store.set_join_invite(row.id, None).await?;
-            }
-            if row.state.is_active() {
-                self.store.set_room_state(row.id, RoomState::Left).await?;
-            }
+        if self.store.member_state(id, self.me()).await? == Some(MemberState::Member) {
+            self.publish_membership(id, RoomOp::Leave, true).await?;
         }
+        // Applying our `Leave` did this already; a room we were only joining ends here.
+        self.on_gone(id, false).await?;
         self.room(id).await
     }
 
@@ -293,39 +312,34 @@ impl Daemon {
                 "text is longer than {MAX_TEXT_BYTES} bytes; send it with --file"
             )));
         }
-        match (file, text) {
-            (Some(path), caption) => self.send_file(row.id, path, caption).await,
+        let message = match (file, text) {
+            (Some(path), caption) => self.send_file(row.id, path, caption).await?,
             (None, Some(body)) => {
-                let wire = Wire::Text { body: body.clone() };
-                let id = self.node.publish(row.id, wire).await?;
+                let envelope = crypto::random_id()?;
                 let new = NewMessage {
-                    id,
+                    id: MessageId::derive(row.id, self.me(), &envelope),
                     room: row.id,
                     author: self.me(),
                     sent_at_ms: now_ms(),
-                    text: Some(body),
+                    text: Some(body.clone()),
                     file: None,
                 };
-                // Subscribers (e.g. the TUI) should see what any client of this daemon sends.
-                // If our own operation's echo got here first, it was stored and published
-                // there already.
-                if let Some(message) = self.store.insert_message(&new).await? {
-                    self.publish_event(Event::Message {
-                        message: message.clone(),
-                    });
-                    return Ok(message);
-                }
-                self.store
-                    .message(id)
+                let body = wire::encode(&Wire::Text { body })?;
+                self.send_bodies(row.id, vec![(envelope, body)], Some(new))
                     .await?
-                    .ok_or_else(|| internal("sent message vanished"))
+                    .ok_or_else(|| internal("sent message vanished"))?
             }
-            (None, None) => Err(invalid("nothing to send: give text or --file")),
-        }
+            (None, None) => return Err(invalid("nothing to send: give text or --file")),
+        };
+        // Subscribers (e.g. the TUI) should see what any client of this daemon sends.
+        self.publish_event(Event::Message {
+            message: message.clone(),
+        });
+        Ok(message)
     }
 
-    /// Publishes a file as a start operation plus chunks, then stores it the same way the
-    /// echo of those operations does (whichever comes first wins; the other is a no-op).
+    /// Sends a file as a start envelope plus one envelope per further chunk, all sealed and
+    /// queued together with our own copy of the message.
     async fn send_file(
         &self,
         room: RoomId,
@@ -342,38 +356,48 @@ impl Daemon {
         let hash = *blake3::hash(&data).as_bytes();
         let name = files::sanitize_name(&path.file_name().unwrap_or_default().to_string_lossy());
 
-        let mut first: Option<MessageId> = None;
+        let start = crypto::random_id()?;
+        let mut bodies = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.iter().enumerate() {
-            let chunk = ByteBuf::from(chunk.to_vec());
-            let wire = match first {
-                None => Wire::FileStart {
-                    name: name.clone(),
-                    size: data.len() as u64,
-                    blake3: ByteArray::new(hash),
-                    chunks: chunks.len() as u32,
-                    caption: caption.clone(),
-                    data: chunk,
-                },
-                Some(start) => Wire::FileChunk {
-                    file: ByteArray::new(*start.as_bytes()),
-                    index: index as u32,
-                    data: chunk,
-                },
+            let part = ByteBuf::from(chunk.to_vec());
+            let (id, wire) = match index {
+                0 => (
+                    start,
+                    Wire::FileStart {
+                        name: name.clone(),
+                        size: data.len() as u64,
+                        blake3: ByteArray::new(hash),
+                        chunks: chunks.len() as u32,
+                        caption: caption.clone(),
+                        data: part,
+                    },
+                ),
+                _ => (
+                    crypto::random_id()?,
+                    Wire::FileChunk {
+                        file: ByteArray::new(start),
+                        index: index as u32,
+                        data: part,
+                    },
+                ),
             };
-            let id = self.node.publish(room, wire).await?;
-            first.get_or_insert(id);
+            bodies.push((id, wire::encode(&wire)?));
         }
-        let id = first.ok_or_else(|| internal("file produced no chunks"))?;
-        let finished = Finished {
+        let id = MessageId::derive(room, self.me(), &start);
+        self.store_file(id, &data)
+            .await
+            .map_err(|err| internal(format!("cannot store file: {err}")))?;
+        let new = NewMessage {
             id,
             room,
             author: self.me(),
             sent_at_ms: now_ms(),
-            name,
-            caption,
-            data: &data,
+            text: caption,
+            file: Some(file_info(name, &data)),
         };
-        Ok(self.deliver_file(&finished).await?)
+        self.send_bodies(room, bodies, Some(new))
+            .await?
+            .ok_or_else(|| internal("sent message vanished"))
     }
 
     /// See [`Request::Recv`]. Gives up quietly (claiming nothing) if the client hangs up.
@@ -470,6 +494,18 @@ impl Daemon {
             })
             .collect();
         Ok(resolve("room", query, &candidates)?)
+    }
+
+    /// Resolves a room that we own and are in; anything else is [`ErrorKind::NotPermitted`].
+    async fn resolve_owned_room(&self, query: &str) -> Result<RoomRow, RpcError> {
+        let row = self.resolve_room(query).await?;
+        if row.state != RoomState::Joined || !self.is_owner(row.id).await? {
+            return Err(not_permitted(format!(
+                "only the owner of `{}` (its creator) can change its members",
+                row.name
+            )));
+        }
+        Ok(row)
     }
 
     async fn resolve_message(&self, query: &str) -> Result<MessageId, RpcError> {

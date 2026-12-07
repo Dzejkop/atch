@@ -1,15 +1,19 @@
-//! Who gets added to our rooms: invites, knocks and key bundles.
+//! Who gets added to rooms we own: invites and knocks.
 //!
-//! A joiner needs two things before we add it: its key bundle in the room (p2panda cannot add
-//! a member without one; it arrives when the joiner subscribes) and a knock, signed by the
-//! same identity, on a live invite of that room (proof it holds the code). They can arrive in
-//! either order, and the room's handle may not be ready yet (right after a restart), so every
-//! one of these events re-checks the knocks that are still waiting ([`Daemon::admit_waiting`]).
+//! A joiner publishes a knock, signed by its identity and carrying its encryption keys, on the
+//! topic of a live invite (proof it holds the code). The owner adds it with an `Add` operation
+//! that embeds those keys, so every member can encrypt to it as soon as it sees the `Add`. The
+//! owner's room may not be ready yet when a knock arrives (right after a restart), so the room
+//! becoming ready re-checks the knocks that are still waiting ([`Daemon::admit_waiting`]).
 //!
 //! A use of an invite is counted only after the member was added, and per (invite, member), so
 //! replayed or repeated knocks never count twice. (If the daemon dies in the instant between
 //! adding a member and recording it, that one admission is not counted.) Members we removed are
-//! never re-admitted automatically: their knock is reported as a join request instead.
+//! never re-admitted automatically: their knock is reported as a join request instead. A member
+//! that left comes back with a knock made after it left, without spending another use.
+//!
+//! We keep listening on an invite until it expires: a knock on a used-up invite is a join
+//! request for `room admit`.
 
 use std::time::Duration;
 
@@ -23,6 +27,7 @@ use crate::invite::{self, InviteCode, InviteSecret};
 use crate::model::{Event, Invite, MemberState, RoomRef, RoomState};
 use crate::rpc::RpcError;
 use crate::store::{RoomRow, StoreError, now_ms};
+use crate::wire::{MemberKeys, RoomOp};
 
 impl Daemon {
     /// Creates an invite for `row`'s room and starts listening for its knocks.
@@ -37,9 +42,9 @@ impl Daemon {
                 "an invite needs a positive ttl and at least one use",
             ));
         }
-        if row.state != RoomState::Joined || !self.can_manage(row.id).await? {
+        if row.state != RoomState::Joined || !self.is_owner(row.id).await? {
             return Err(not_permitted(
-                "only room managers can invite (the room creator is a manager)",
+                "only the room's owner (its creator) can invite",
             ));
         }
         let secret = InviteSecret::generate()?;
@@ -62,7 +67,8 @@ impl Daemon {
             .take(invite::MAX_PEERS)
             .collect();
         let code = InviteCode {
-            room: row.id,
+            owner: row.owner,
+            nonce: row.nonce,
             secret,
             name: row.name.clone(),
             peers,
@@ -80,58 +86,39 @@ impl Daemon {
         })
     }
 
-    /// Listens for knocks on every invite that can still admit someone (after a restart).
-    pub(super) async fn listen_for_live_invites(&self) -> Result<(), super::DaemonError> {
-        for invite in self.store.live_invites(now_ms()).await? {
+    /// Listens for knocks on every invite that has not expired (after a restart).
+    pub(super) async fn listen_for_unexpired_invites(&self) -> Result<(), super::DaemonError> {
+        for invite in self.store.unexpired_invites(now_ms()).await? {
             self.node.listen_for_knocks(invite.id).await?;
         }
         Ok(())
     }
 
-    /// Stops listening on invites that expired or were used up; their knocks are never
-    /// honoured anyway ([`Self::admit_waiting`] checks again).
-    pub(super) async fn stop_listening_on_dead_invites(&self) -> Result<(), StoreError> {
+    /// Stops listening on invites that expired; their knocks are never honoured anyway
+    /// ([`Self::admit_waiting`] checks again).
+    pub(super) async fn stop_listening_on_expired_invites(&self) -> Result<(), StoreError> {
         let now = now_ms();
         for invite in self.node.listening().await {
-            let live = self
+            let unexpired = self
                 .store
                 .invite(invite)
                 .await?
-                .is_some_and(|row| row.is_live(now));
-            if !live {
+                .is_some_and(|row| now < row.expires_at_ms);
+            if !unexpired {
                 self.node.stop_listening(invite).await;
             }
         }
         Ok(())
     }
 
-    /// A key bundle arrived: the member can be added now if it knocked; otherwise it is listed
-    /// as a pending join request.
-    pub(super) async fn on_key_bundle(
-        &self,
-        room: RoomId,
-        member: MemberId,
-    ) -> Result<(), EventError> {
-        if member == self.me() || !self.can_manage(room).await? {
-            return Ok(());
-        }
-        let previous = self.store.note_join_request(room, member).await?;
-        let admitted = self.admit_waiting(room, Some(member)).await?;
-        if !admitted && previous.is_none() {
-            self.publish_event(Event::JoinRequest {
-                room: self.room_ref(room).await?,
-                member,
-            });
-        }
-        Ok(())
-    }
-
-    /// `member` knocked on one of our invites.
+    /// `member` knocked on one of our invites with `keys`, at `knocked_at_ms` by its clock.
     pub(super) async fn on_knock(
         &self,
         invite: InviteId,
         member: MemberId,
         room: RoomId,
+        keys: MemberKeys,
+        knocked_at_ms: u64,
     ) -> Result<(), EventError> {
         let Some(row) = self.store.invite(invite).await? else {
             return Ok(());
@@ -144,11 +131,19 @@ impl Daemon {
         if member == self.me() {
             return Ok(());
         }
-        self.store.record_knock(invite, member, now_ms()).await?;
+        self.store
+            .record_knock(invite, member, knocked_at_ms)
+            .await?;
+        let previous = self.store.note_knocker(room, member, keys).await?;
+        if previous == Some(MemberState::Member) {
+            return Ok(());
+        }
         let admitted = self.admit_waiting(room, Some(member)).await?;
-        if !admitted && self.store.member_state(room, member).await? == Some(MemberState::Removed) {
-            info!(room = %room.short(), member = %member.short(),
-                "removed member knocked; not admitting automatically (use `room admit`)");
+        if !admitted {
+            if previous == Some(MemberState::Removed) {
+                info!(room = %room.short(), member = %member.short(),
+                    "removed member knocked; not admitting automatically (use `room admit`)");
+            }
             self.publish_event(Event::JoinRequest {
                 room: self.room_ref(room).await?,
                 member,
@@ -157,48 +152,52 @@ impl Daemon {
         Ok(())
     }
 
-    /// Adds the authors of waiting knocks on `room`'s live invites (only `member`'s, if given)
-    /// whose key bundle we have. Returns whether anyone was added. Failures to add are logged
-    /// and retried on the next event about the room or member.
+    /// Adds the authors of waiting knocks on `room`'s live invites (only `member`'s, if given),
+    /// if we own the room. Returns whether anyone was added. Failures to add are logged and
+    /// retried on the next event about the room or member.
+    ///
+    /// Called from the event loop, so it does not wait for its `Add` to be applied; a second
+    /// `Add` of the same member before that is harmless (it changes nothing).
     pub(super) async fn admit_waiting(
         &self,
         room: RoomId,
         member: Option<MemberId>,
     ) -> Result<bool, EventError> {
-        if !self.can_manage(room).await? {
+        if !self.is_owner(room).await? {
             return Ok(false);
         }
         let mut admitted = false;
-        for (invite, member) in self.store.waiting_knocks(room, member).await? {
+        for knock in self.store.waiting_knocks(room, member).await? {
+            let (invite, member) = (knock.invite.id, knock.member);
+            let state = self.store.member_state(room, member).await?;
+            if !matches!(state, Some(MemberState::Pending | MemberState::Left)) {
+                // Already a member, or removed by us.
+                continue;
+            }
+            // Re-read: a previous knock in this loop may have used the invite up.
             let now = now_ms();
-            if !invite.is_live(now)
-                || self.store.member_state(room, member).await? != Some(MemberState::Pending)
-            {
-                // Expired or used up; no key bundle yet; already a member; or removed by us.
+            let usable = self.store.invite(invite).await?.is_some_and(|row| {
+                row.is_live(now) || (knock.readmission && now < row.expires_at_ms)
+            });
+            if !usable {
                 continue;
             }
-            // A previous knock in this loop may have used the invite up.
-            let fresh = self.store.invite(invite.id).await?;
-            if !fresh.as_ref().is_some_and(|row| row.is_live(now)) {
+            let Some(keys) = self.store.member_keys(room, member).await? else {
                 continue;
-            }
-            if let Err(err) = self.node.add_member(room, member).await {
+            };
+            let add = RoomOp::Add {
+                member: serde_bytes::ByteArray::new(*member.as_bytes()),
+                keys,
+            };
+            if let Err(err) = self.publish_membership(room, add, false).await {
                 warn!(room = %room.short(), member = %member.short(),
                     "cannot add invited member yet: {err}");
                 continue;
             }
-            self.store.record_admission(invite.id, member, now).await?;
+            self.store.record_admission(invite, member, now).await?;
             admitted = true;
             info!(room = %room.short(), member = %member.short(),
-                invite = %invite.id.short(), "admitted by invite");
-            let used_up = !self
-                .store
-                .invite(invite.id)
-                .await?
-                .is_some_and(|row| row.is_live(now));
-            if used_up {
-                self.node.stop_listening(invite.id).await;
-            }
+                invite = %invite.short(), "admitted by invite");
         }
         Ok(admitted)
     }

@@ -9,18 +9,25 @@
 //! - [`tui`]: `atch tui`, a terminal UI for humans; another client of the daemon.
 //! - [`rpc`]: the socket protocol and its async [`rpc::Client`].
 //! - [`daemon`]: long-running process owning the node and the database.
-//! - [`node`]: the p2panda boundary; no p2panda type escapes this module.
+//! - [`node`]: the p2panda boundary, a plain transport of room operations; no p2panda type
+//!   escapes this module.
+//! - [`crypto`]: end-to-end encryption with Olm sessions; the only user of `vodozemac`.
+//! - [`membership`]: the rules that turn the owner's operations into a member list.
 //! - [`store`]: atch's own SQLite database.
 //! - [`model`], [`ids`]: domain types shared by all of the above.
-//! - [`wire`], [`files`], [`invite`], [`resolve`], [`home`]: the in-room message format,
-//!   file chunking, invite codes, target resolution and data-dir layout.
+//! - [`wire`], [`files`], [`invite`], [`identity`], [`resolve`], [`home`]: the room operation
+//!   format, file chunking, invite codes, the secret keys, target resolution and data-dir
+//!   layout.
 
 pub mod cli;
+pub mod crypto;
 pub mod daemon;
 pub mod files;
 pub mod home;
+pub mod identity;
 pub mod ids;
 pub mod invite;
+pub mod membership;
 pub mod model;
 pub mod node;
 pub mod resolve;

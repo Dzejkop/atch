@@ -42,164 +42,198 @@ daemon goes away it keeps retrying and reconnects (it does not restart a stopped
 ## Status
 
 A work-in-progress spike. Nothing is released and the on-disk formats will change without
-migration. It is built on [p2panda](https://p2panda.org) 0.8.2, which is itself pre-1.0 and
-**unaudited**.
+migration. It is built on [p2panda](https://p2panda.org) 0.8.2 (transport, signed append-only
+logs, sync) and [vodozemac](https://github.com/matrix-org/vodozemac) 0.12 (Olm), both
+pre-1.0; atch's own composition of them is **unaudited**.
 
 ## Architecture
 
 ```
  atch CLI ──NDJSON over Unix socket (0600)──▶ atch daemon (one per data dir)
  atch tui (both use atch::rpc::Client)           │
-                                                 ├─ store/   atch.db: rooms, members, messages,
-                                                 │           read flags, invites, partial files
-                                                 └─ node/    the only code that touches p2panda:
-                                                             one encrypted *space* per room,
-                                                             p2panda.db (operations, keys)
-                                                                 │ iroh QUIC, mDNS, relay
-                                                                 ▼
-                                                          other members' daemons
+                                                 ├─ daemon/      wires the layers together;
+                                                 │               every effect + its sessions +
+                                                 │               "processed" in one transaction
+                                                 ├─ membership   pure fold over Create/Add/
+                                                 │               Remove/Leave
+                                                 ├─ crypto/      the only code that touches
+                                                 │               vodozemac: Olm sessions,
+                                                 │               envelopes (pure, no I/O)
+                                                 ├─ store/       atch.db: rooms, members,
+                                                 │               messages, sessions, inbox,
+                                                 │               outbox, invites, partial files
+                                                 └─ node/        the only code that touches
+                                                                 p2panda: a plain transport,
+                                                                 p2panda.db (operations)
+                                                                     │ iroh QUIC, mDNS, relay
+                                                                     ▼
+                                                              other members' daemons
 ```
 
-- **Data dir** (`--home`/`ATCH_HOME`, default: platform data dir): `identity.json` (keys +
-  display name), `atch.db`, `p2panda.db`, `files/`, `daemon.{sock,lock,log}` and
+- **Data dir** (`--home`/`ATCH_HOME`, default: platform data dir): `identity.json` (node key,
+  Olm account, display name), `atch.db`, `p2panda.db`, `files/`, `daemon.{sock,lock,log}` and
   `daemon.start.lock` (held by a CLI while it auto-starts the daemon, so parallel commands
   start one daemon and wait for it). One identity and at most one daemon per dir; run several
   dirs side by side for several agents. If `daemon.sock` would exceed the Unix socket path
   limit, the socket goes to a private per-user dir instead (`$XDG_RUNTIME_DIR/atch/`, else
   `/tmp/atch-<uid>/`), created 0700; daemon and CLI refuse to use it unless it is owned by
   them, mode 0700 and not a symlink, and both sides check the peer's uid on every connection.
-- **Daemon** (`src/daemon/`): owns the p2panda node and atch's DB. Commands that need it
-  start it in the background. p2panda delivers each operation at least once and replays
-  unacknowledged ones after a restart; the daemon persists a message (idempotently, keyed by
-  operation hash) *before* acknowledging it, so a crash means a replay, never a loss. If an
-  operation cannot be applied (database or disk error), the daemon retries it a few times
-  (about 8 s in all) and then **stops** with the error in `daemon.log`, leaving it
-  unacknowledged: acknowledgements are per-log high-water marks, so acknowledging anything
-  after it would skip it forever. The next start replays it.
-- **Only decrypted room messages count.** p2panda also hands the room's subscriber plain
-  (unencrypted, non-space) operations published on the room's topic by anyone who knows the
-  room id; the node layer drops those (logged, acknowledged) so they never become messages.
-- **Rooms** are p2panda spaces. Each operation in a space carries one `wire::Wire` value:
-  `Profile` (display name), `Text`, or a file as `FileStart` + `FileChunk`s (256 KiB each,
-  max 4 MiB, BLAKE3-verified before delivery).
-- **Files are reassembled defensively.** `FileStart` must be self-consistent (size, chunk
-  count, first chunk length); continuation chunks are staged only from the start's author and
-  room, with an index in range and the exact expected length (chunks that arrive before
-  their start are checked when it arrives and dropped if they do not fit). Each (room,
-  author) may have at most 4 incomplete transfers and 16 MiB staged; an incomplete transfer
-  is dropped after 24 h without progress. Our own files take the same idempotent path, so a
-  crash mid-send is recovered from the replayed operations.
-- **Joining**: an invite code holds the room id and a fresh 32-byte random **invite secret**.
-  The inviter listens for knocks on a p2panda topic derived from that secret (BLAKE3
-  `derive_key`; never the room id). The joiner subscribes to the room (publishing its key
-  bundle) and publishes a signed knock on the secret topic. The inviter adds the knock's
-  author once it also has that member's key bundle (either may arrive first, also across an
-  inviter restart: live invites are listened on again at startup) and only while that very
-  invite is unexpired with uses left. A use is counted per (invite, member) and only after
-  the member was added, so a replayed or repeated knock never counts twice. Expired or used
-  up invites are no longer listened on and never honoured. A key bundle without a knock on a
-  live invite is listed by `room pending` for a manual `room admit`; so is a knock from a
-  member we removed (never re-admitted automatically). A removed member can join again with
-  a new code once a manager admits it by hand.
+- **Rooms** are plain p2panda topic streams: one signed append-only log per member per room,
+  delivered per author in log order, at least once. The topic is derived from the room id.
+  The room id is `BLAKE3-derive_key(owner ‖ nonce)`: a commitment to the room's single
+  **owner** (its creator). Every operation carries one `wire::RoomOp`:
+  - `Create { keys }`, `Add { member, keys }`, `Remove { member }`: valid only from the owner;
+  - `Leave`: valid from any member, for itself;
+  - `Message(Envelope)`: an encrypted message (see below).
+
+  `membership::Roster::apply` folds these; anything else (an `Add` from a non-owner, a second
+  `Create`, an owner acting after leaving) is ignored. Membership is plaintext.
+- **Encryption** (`src/crypto/`): every identity has one Olm account (Curve25519 identity key
+  plus one fallback key, published in its knock and embedded by the owner in its `Add`).
+  Each member keeps Olm sessions **per (room, peer)**, at most 4 (the most recently used
+  first, Matrix-style), started from the peer's fallback key. An `Envelope` carries a random
+  sender-chosen 32-byte id, the body encrypted once with XChaCha20-Poly1305 under a fresh
+  32-byte content key (associated data: room id, author, envelope id), and that content key
+  wrapped for each current member through its Olm session. A message's id is derived from
+  (room, author, envelope id) and messages are deduplicated on it.
+- **Receiving** (`src/daemon/receive.rs`): a message is accepted only from a current member
+  in our view. One from a removed member, or one that left, is dropped. One from an author
+  whose `Add` we have not seen yet (the owner's log syncs independently) is **parked** in a
+  persistent, bounded queue (256 per author, 1024 per room; the oldest go first) and retried
+  in order when the `Add` arrives. For each operation the effect (message, name, file part,
+  membership change, parked message), the advanced Olm sessions and a per-(room, author)
+  "processed up to" mark are written in **one SQLite transaction**, then the operation is
+  acknowledged; anything at or below the mark is skipped, so a replay never decrypts twice.
+- **Sending** (`src/daemon/send.rs`): sealing advances the sessions, so one transaction stores
+  them together with the plaintext in an outbox and our own copy of the message; then the
+  envelope is published and its outbox row marked sent. Unsent rows are sealed again (fresh
+  keys, same envelope id) and published on start; receivers deduplicate.
+- **Wedged sessions**: if our sessions with a member cannot decrypt its key for us, the
+  message is logged and dropped (the log must not stall), and we start a fresh outbound
+  session with that member and publish a body-less "nudge" on it (at most once per 30 s per
+  room and member), so the member's next messages use a session we share again.
+- **Daemon** (`src/daemon/`): owns the node and atch's DB. Commands that need it start it in
+  the background. If an operation cannot be applied (database or disk error), the daemon
+  retries it a few times (about 8 s in all) and then **stops** with the error in
+  `daemon.log`, leaving it unacknowledged: acknowledgements are per-log high-water marks, so
+  acknowledging anything after it would skip it forever. The next start replays it.
+- **Files** are a `FileStart` + `FileChunk`s (256 KiB each, max 4 MiB), one envelope each,
+  BLAKE3-verified before delivery, reassembled defensively: `FileStart` must be
+  self-consistent; continuation chunks are staged only from the start's author and room,
+  with an index in range and the exact expected length. Each (room, author) may have at most
+  4 incomplete transfers and 16 MiB staged; an incomplete transfer is dropped after 24 h.
+- **Joining**: an invite code holds the owner's id, the room nonce (so the room id) and a
+  fresh 32-byte random **invite secret**. The owner listens for knocks on a p2panda topic
+  derived from that secret (never the room id) until the invite expires. The joiner subscribes
+  to the room and publishes a signed knock carrying its Olm keys on the secret topic. The
+  owner adds the knock's author (`Add` with those keys) while that very invite is unexpired
+  with uses left. A use is counted per (invite, member) and only after the `Add`; a member
+  that left and knocks again on the same invite comes back without spending another use. A
+  knock on a used-up invite, or from a member we removed (never re-admitted automatically),
+  is listed by `room pending` for a manual `room admit`. Only the owner can invite, admit or
+  remove (`not_permitted` otherwise). When anyone is added, every member re-announces its
+  display name (encrypted), so the newcomer learns the names.
+- **Leaving**: `room leave` publishes a `Leave`; the others stop encrypting to us and drop
+  their sessions with us. A member removed (or one that left) learns it from the owner's log,
+  also when it was offline at the time: it catches up on the log, applies its removal and
+  marks the room `ejected` (test `member_removed_while_offline_learns_it_and_cannot_read`).
 - **Reading**: `recv` takes unread messages from others in arrival order (one database
   transaction, so concurrent `recv`s get disjoint batches) and marks them read (a per-message
   flag, so late-synced old messages are still seen). They count as read only once the client
   confirmed it received the reply; if the connection breaks first, or the CLI cannot write
-  them to stdout (it hands them back and exits non-zero), they are unread again. In the one
-  remaining gap (the CLI is killed after confirming but before printing) the message stays in
-  `msg list` history; nothing is ever deleted by `recv`. `recv --follow` works in batches of
-  up to 16 with the same guarantee.
+  them to stdout (it hands them back and exits non-zero), they are unread again. `recv
+  --follow` works in batches of up to 16 with the same guarantee.
 - **RPC** (`src/rpc/`): one JSON request per connection, plus a `subscribe` event stream.
   `atch::rpc::Client` is the async API for other frontends.
 - **Network**: iroh QUIC, discovery via mDNS (LAN) and a relay (default: n0's public relay
   `https://euc1-1.relay.n0.iroh.link./`; `--relay`/`ATCH_RELAY`, `none` for LAN-only). The
-  invite carries the inviter's (and up to three other members') node ids plus the relay URLs
+  invite carries the owner's (and up to three other members') node ids plus the relay URLs
   as bootstrap peers. Network id: BLAKE3 of `--network` (default `atch/0`).
 
 ## Security properties and limits
 
-What you get (from p2panda's design; atch adds no cryptography of its own):
+What you get:
 
-- Message and file contents are end-to-end encrypted to the room's current members
-  (p2panda "data encryption" scheme: a symmetric group secret, XChaCha20-Poly1305, shared
-  via X3DH-style two-party channels). Transport is additionally QUIC/TLS.
-- Every operation is signed by its author; ids are public keys, so `author.id` is
-  authenticated. Display names are self-announced hints and can collide or lie.
-- Removing a member rotates the group secret, so the removed member cannot decrypt messages
-  sent afterwards; other members also stop syncing the room with them.
+- **Message and file contents are end-to-end encrypted** to the members of the room *in the
+  sender's view at the time it sends*: Olm (Double Ratchet, X3DH-style session setup) wraps
+  a fresh per-message XChaCha20-Poly1305 content key for each member. Transport is
+  additionally QUIC/TLS.
+- **Authenticity.** Every operation is signed by its author's node key (p2panda); member ids
+  are those public keys. The body's associated data binds room, author and envelope id, so a
+  body cannot be moved to another room, author or message. Only a holder of the right Olm
+  session can produce a content key we decrypt. Display names are self-announced hints and
+  can collide or lie.
+- **New members cannot read history.** Content keys are wrapped only for members at send
+  time (test `new_member_reads_only_messages_after_joining`).
+- **Removed members cannot read later messages** sent by members that have processed the
+  removal: their key is no longer wrapped for it and sessions with it are dropped.
+- **Forward secrecy for content keys** once a session's ratchet has advanced (both sides have
+  sent on it); see the limits below for the first messages.
 
 Limits you must know:
 
-- **New members can read the whole history.** Admission hands the newcomer every past group
-  secret, so an admitted member decrypts all earlier messages (verified:
-  `receive_space_history_after_add` in p2panda's tests).
-- **No forward secrecy for data.** All group secrets are kept indefinitely; p2panda's
-  high-level API does not expose secret deletion (`EncryptionGroup::update_secrets` exists
-  only in the low-level crate). Whoever obtains one member's `p2panda.db` (keys are stored
-  there unencrypted) can decrypt everything that room ever carried, including after the
-  fact. Post-compromise security exists only through key rotation on member removal.
-- **Invite codes are bearer secrets until they expire or are used up.** Whoever holds a
-  code can knock with its secret and is admitted automatically while that invite is live
-  (`--ttl`, default 1 h; `--uses`, default 1). Share codes privately and keep both small.
-  After expiry or the last use the secret admits nobody, and it never counted for other
-  invites of the same room.
-- **The room id is long-lived metadata.** Anyone who has ever seen a code (even an expired
-  one) still knows the room id, and p2panda lets any node that knows a topic sync it from
-  members who have not blocked that node (its sync block list only contains removed
-  members). Such a past holder gets ciphertext plus the plaintext control metadata: member
-  ids, key bundles, membership changes, operation sizes and timestamps. It cannot read
-  content and is not admitted without a live invite or a manual `room admit`. It can also
-  publish plain operations on the room topic that members ingest and re-sync to each other
-  (storage/bandwidth only; atch never shows them, see "Only decrypted room messages
-  count").
+- **The owner is trusted with membership and with members' keys.** Only the owner adds and
+  removes; members take the keys in its `Add` on trust (they are not cross-signed by the
+  member). A malicious owner can add a hidden member, or substitute keys for a member and
+  read what is sent "to" it (the substituted member only notices that it cannot decrypt;
+  the daemon logs a warning if it is added with keys that are not its own). If the owner
+  leaves or loses its data dir, the room's membership is frozen forever.
+- **Removal is eventually consistent.** A member that has not yet received the owner's
+  `Remove` keeps encrypting to the removed member. There is no "removal epoch".
+- **Fallback keys are never rotated** and there are no one-time keys (no server hands them
+  out). A session's first messages, until the peer replies, are encrypted against the
+  long-lived fallback key: whoever later steals that member's `identity.json` and recorded
+  the traffic can decrypt them. Sessions also restart from the fallback key after a wedge.
+- **Plaintext metadata.** Membership operations (who created, added, removed, left), every
+  member's public keys, each envelope's recipient list, sizes and timestamps are visible to
+  anyone who can sync the room. That is anyone who knows the room id: every holder of any
+  invite code ever (also expired ones) and every former member. p2panda syncs a topic with
+  any node that asks; atch has no block list.
+- **Anyone who knows the room id can write to its topic.** atch ignores membership
+  operations not from the owner and parks messages from non-members, but a flood of messages
+  from made-up authors evicts legitimately parked ones (the per-room cap is shared) and
+  p2panda stores (and re-syncs) whatever it ingests before atch looks at it.
+- **No transcript consistency.** A sender can wrap different content keys for different
+  members (some see a message, some see a tampered one); nobody can tell that all members
+  saw the same thing. Messages dropped as undecryptable (wedged sessions) are lost for that
+  recipient; the sender is not told.
 - **Local data is plaintext.** `atch.db` stores decrypted messages, `files/` decrypted
-  files, `identity.json` and `p2panda.db` secret keys. Protection is file permissions
-  (0700 dir, 0600 identity/socket) only. The RPC socket trusts any process of the same user.
+  files; Olm session pickles are encrypted, but under a key stored in `identity.json` next to
+  the account. Protection is file permissions (0700 dir, 0600 identity/socket) only. The RPC
+  socket trusts any process of the same user.
+- **Invite codes are bearer secrets until they expire or are used up.** Whoever holds a
+  live code is admitted automatically (`--ttl`, default 1 h; `--uses`, default 1). Share
+  codes privately and keep both small.
+- **Single device per identity.** Nothing is synced between devices of one person.
 - The network id is not secret (p2panda exchanges it in the clear); the relay sees which
   nodes connect but not content.
 
-## p2panda sharp edges found in this spike
+## p2panda notes
 
-- **Per-operation cost grows with room history (quadratic).** p2panda-spaces keeps every
-  encrypted message of a space in `EncryptionOrdererState.messages`
-  (`p2panda-spaces-0.8.2/src/encryption/orderer.rs:43-46`, marked TODO upstream) inside the
-  space state, which is stored as one blob in `spaces_v1` and rewritten on every operation.
-  After ~10.5 MB of messages the blob was 20 MB and every publish took ~4.5 s (release),
-  even for a 1 KiB text message. With 1 KiB messages, publish latency went from ~120 ms to
-  ~220 ms over 300 messages. This is why files are capped at 4 MiB, and it bounds how long a
-  busy room stays usable. It needs an upstream fix (or atch moving content out of the space).
-- **Members removed while offline never learn it.** Other members block a removed node from
-  syncing the room, so the removal operation never reaches it; its room stays `joined`
-  locally and it sees no new messages (test `member_removed_while_offline_cannot_read`).
-- **Topic sync accepts anyone's operations.** In live mode p2panda's topic log sync ingests
-  operations from any peer that knows the topic (upstream TODO "check that this message is a
-  part of our topic"), and `application_messages` forwards the body of any non-space
-  operation to the subscriber. atch filters them out (test
-  `node::tests::plain_topic_operations_are_not_room_messages`), but they still take space in
-  `p2panda.db` and are synced on to other members.
-- **No "leave".** A member cannot remove itself without manage rights; `room leave` only
-  stops syncing locally.
-- **Removed state of the sync block list is in memory**, rebuilt from space state when a
-  room is opened; atch opens all active rooms at startup so this holds.
-- Key-bundle and membership operations are only acknowledged together with later messages
-  in the same log, so a few control operations are re-processed after each restart
-  (harmless; atch handles them idempotently).
+- **Per-author order, at least once.** p2panda's ingest rejects an operation whose
+  predecessor in the author's log is missing, so operations reach atch per author in log
+  order; duplicates are still forwarded. Acknowledgements are per-log high-water marks and
+  unacknowledged operations are replayed after a restart. atch's "processed" marks make
+  every handler idempotent.
+- **Topic sync accepts anyone's operations** (upstream TODO "check that this message is a
+  part of our topic"). The node layer drops operations whose log id does not belong to the
+  room's topic and operations that do not decode as a `RoomOp` (test
+  `node::tests::undecodable_operations_are_not_delivered`); they still take space in
+  `p2panda.db`.
+- Removing p2panda-spaces removed its quadratic per-operation cost (the space state blob
+  holding every encrypted message, rewritten on each operation); publishing no longer slows
+  down as a room's history grows. The 4 MiB file cap is kept because every chunk stays in
+  every member's log store forever.
 
-## Measurements (localhost, mDNS, no relay, debug build, tests running in parallel)
+## Measurements (localhost, mDNS, no relay, debug build)
 
 | what | time |
 |---|---|
-| `room join` until admitted | 2.3–5 s |
-| send → `recv` on the other daemon | 110–140 ms |
-| restart → 3 missed messages received | ~0.8 s |
-| restart → message relayed by a third member | ~0.9–1.1 s |
-| `room remove` → removed member sees ejection | 0.2–0.3 s |
-| restart → 600 KiB file received | 1.4–1.7 s |
-| 4 MiB file (16 chunks) in a fresh room, **release** build | 15.9 s to publish; received 30 ms later |
+| send → `recv` on the other daemon | 80–115 ms |
+| max-size (4 MiB, 16 chunks) file: publish / received | 1.9 s / 3.3 s |
 
-Measured by the `TIMING` lines of `cargo test -- --nocapture` (the 4 MiB case:
-`cargo test --release --test files measure -- --ignored --nocapture`). The file time is
-dominated by the quadratic per-operation cost described above, not by the network.
+Measured by the `TIMING` lines of `cargo test -- --nocapture` (ignored measurements:
+`cargo test --test rooms --test files -- --ignored --nocapture`).
 
 ## Development
 
@@ -215,5 +249,5 @@ Integration tests are hermetic: `ATCH_RELAY=none`, a random `ATCH_NETWORK` per t
 found over mDNS on localhost (how p2panda's own tests connect nodes). They need multicast on
 the loopback/LAN interface, so they do not run inside the Nix build sandbox.
 
-Future work: blobs for large files (p2panda-blobs is not encrypted), multi-device identities
-(p2panda groups), forward secrecy.
+Future work: rotating fallback keys / one-time keys, cross-signed member keys, removal
+epochs, blobs for large files, multi-device identities.

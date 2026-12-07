@@ -421,7 +421,7 @@ mod tests {
             "{screen}"
         );
         assert!(
-            screen.contains("#ops · 2 members · joined · manage"),
+            screen.contains("#ops · 2 members · joined · owner"),
             "{screen}"
         );
         assert!(screen.contains("bob·02000000: build is green"), "{screen}");

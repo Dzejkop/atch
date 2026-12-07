@@ -2,8 +2,8 @@
 
 use sqlx::Row;
 
-use super::{Store, StoreError, now_ms, parse};
-use crate::ids::{InviteId, RoomId};
+use super::{Store, StoreError, Tx, now_ms, parse};
+use crate::ids::{InviteId, MemberId, RoomId};
 use crate::model::{Access, Room, RoomState};
 
 /// A room's local bookkeeping row.
@@ -11,8 +11,12 @@ use crate::model::{Access, Room, RoomState};
 pub struct RoomRow {
     pub id: RoomId,
     pub name: String,
+    /// The room's owner, the only one whose membership operations count.
+    pub owner: MemberId,
+    /// The owner's nonce the room id is derived from (invites carry it).
+    pub nonce: [u8; 32],
     pub state: RoomState,
-    /// Display name we last announced in this room, if any.
+    /// Display name we last announced to the room's current members, if any.
     pub announced_name: Option<String>,
     /// While joining: the invite we knock on (re-knocked after a restart).
     pub join_invite: Option<InviteId>,
@@ -25,6 +29,8 @@ impl Store {
         &self,
         id: RoomId,
         name: &str,
+        owner: MemberId,
+        nonce: [u8; 32],
         state: RoomState,
     ) -> Result<RoomRow, StoreError> {
         if let Some(existing) = self.room(id).await? {
@@ -36,16 +42,23 @@ impl Store {
             candidate = format!("{name}-{suffix}");
             suffix += 1;
         }
-        sqlx::query("INSERT INTO rooms (id, name, state, created_at) VALUES (?, ?, ?, ?)")
-            .bind(id.to_hex())
-            .bind(&candidate)
-            .bind(state.as_str())
-            .bind(now_ms() as i64)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO rooms (id, name, owner, nonce, state, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_hex())
+        .bind(&candidate)
+        .bind(owner.to_hex())
+        .bind(nonce.as_slice())
+        .bind(state.as_str())
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await?;
         Ok(RoomRow {
             id,
             name: candidate,
+            owner,
+            nonce,
             state,
             announced_name: None,
             join_invite: None,
@@ -54,7 +67,7 @@ impl Store {
 
     pub async fn room(&self, id: RoomId) -> Result<Option<RoomRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, state, announced_name, join_invite FROM rooms WHERE id = ?",
+            "SELECT id, name, owner, nonce, state, announced_name, join_invite FROM rooms WHERE id = ?",
         )
         .bind(id.to_hex())
         .fetch_optional(&self.pool)
@@ -64,7 +77,7 @@ impl Store {
 
     async fn room_by_name(&self, name: &str) -> Result<Option<RoomRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, state, announced_name, join_invite FROM rooms WHERE name = ?",
+            "SELECT id, name, owner, nonce, state, announced_name, join_invite FROM rooms WHERE name = ?",
         )
         .bind(name)
         .fetch_optional(&self.pool)
@@ -75,7 +88,8 @@ impl Store {
     /// All rooms, oldest first.
     pub async fn room_rows(&self) -> Result<Vec<RoomRow>, StoreError> {
         sqlx::query(
-            "SELECT id, name, state, announced_name, join_invite FROM rooms ORDER BY created_at",
+            "SELECT id, name, owner, nonce, state, announced_name, join_invite FROM rooms
+             ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await?
@@ -107,7 +121,11 @@ impl Store {
         Ok(())
     }
 
-    pub async fn set_announced_name(&self, id: RoomId, name: &str) -> Result<(), StoreError> {
+    pub async fn set_announced_name(
+        &self,
+        id: RoomId,
+        name: Option<&str>,
+    ) -> Result<(), StoreError> {
         sqlx::query("UPDATE rooms SET announced_name = ? WHERE id = ?")
             .bind(name)
             .bind(id.to_hex())
@@ -116,7 +134,7 @@ impl Store {
         Ok(())
     }
 
-    /// Rooms with member counts, our access and unread counts.
+    /// Rooms with member counts, our role and unread counts.
     pub async fn rooms(&self) -> Result<Vec<Room>, StoreError> {
         let rows = sqlx::query(
             "SELECT r.id, r.name, r.state,
@@ -147,10 +165,28 @@ impl Store {
     }
 }
 
+impl Tx {
+    /// Forgets which name we announced in `room`, so it is announced again (to a new member).
+    pub async fn clear_announced_name(&mut self, id: RoomId) -> Result<(), StoreError> {
+        sqlx::query("UPDATE rooms SET announced_name = NULL WHERE id = ?")
+            .bind(id.to_hex())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+}
+
 fn room_row(row: sqlx::sqlite::SqliteRow) -> Result<RoomRow, StoreError> {
     Ok(RoomRow {
         id: parse("rooms.id", row.try_get("id")?)?,
         name: row.try_get("name")?,
+        owner: parse("rooms.owner", row.try_get("owner")?)?,
+        nonce: <[u8; 32]>::try_from(row.try_get::<Vec<u8>, _>("nonce")?).map_err(|bytes| {
+            StoreError::Corrupt {
+                column: "rooms.nonce",
+                value: format!("{} bytes", bytes.len()),
+            }
+        })?,
         state: room_state(row.try_get("state")?)?,
         announced_name: row.try_get("announced_name")?,
         join_invite: row
@@ -187,7 +223,7 @@ mod tests {
         let c = RoomId::from_bytes([3; 32]);
         assert_eq!(
             store
-                .insert_room(a, "ops", RoomState::Joined)
+                .insert_room(a, "ops", store.me(), [0; 32], RoomState::Joined)
                 .await
                 .unwrap()
                 .name,
@@ -195,7 +231,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .insert_room(b, "ops", RoomState::Joining)
+                .insert_room(b, "ops", store.me(), [0; 32], RoomState::Joining)
                 .await
                 .unwrap()
                 .name,
@@ -203,7 +239,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .insert_room(c, "ops", RoomState::Joining)
+                .insert_room(c, "ops", store.me(), [0; 32], RoomState::Joining)
                 .await
                 .unwrap()
                 .name,
@@ -212,7 +248,7 @@ mod tests {
         // Re-inserting a known room keeps it unchanged.
         assert_eq!(
             store
-                .insert_room(b, "x", RoomState::Joined)
+                .insert_room(b, "x", store.me(), [0; 32], RoomState::Joined)
                 .await
                 .unwrap()
                 .name,

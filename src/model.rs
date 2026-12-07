@@ -35,13 +35,13 @@ pub fn clean_name(name: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomState {
-    /// Subscribed and waiting for a manager to admit us.
+    /// Subscribed and waiting for the owner to admit us.
     Joining,
-    /// A member that can read (and usually write).
+    /// A member: we read and send.
     Joined,
-    /// A manager removed us; we can no longer read new messages.
+    /// The owner removed us; we can no longer read new messages.
     Ejected,
-    /// We unsubscribed locally (`room leave`). Other members still list us.
+    /// We left (`room leave`); others stop encrypting to us.
     Left,
 }
 
@@ -73,38 +73,30 @@ impl RoomState {
     }
 }
 
-/// What a member may do in a room.
+/// A member's role in a room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
-    /// May sync but not decrypt.
-    Pull,
-    /// May read.
-    Read,
-    /// May read and send.
-    Write,
-    /// May also add and remove members (room creators get this).
-    Manage,
+    /// Reads and sends.
+    Member,
+    /// The room's creator: also the only one who invites, admits and removes members.
+    Owner,
 }
 
 impl Access {
     /// Stable string used in the database and JSON.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Pull => "pull",
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Manage => "manage",
+            Self::Member => "member",
+            Self::Owner => "owner",
         }
     }
 
     /// Inverse of [`Self::as_str`].
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "pull" => Self::Pull,
-            "read" => Self::Read,
-            "write" => Self::Write,
-            "manage" => Self::Manage,
+            "member" => Self::Member,
+            "owner" => Self::Owner,
             _ => return None,
         })
     }
@@ -114,12 +106,14 @@ impl Access {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberState {
-    /// Announced a key bundle but has not been admitted (see `room pending`).
+    /// Knocked but has not been admitted (see `room pending`).
     Pending,
     /// Current member.
     Member,
-    /// Was a member and has been removed.
+    /// Was a member and has been removed by the owner.
     Removed,
+    /// Was a member and left.
+    Left,
 }
 
 impl MemberState {
@@ -129,6 +123,7 @@ impl MemberState {
             Self::Pending => "pending",
             Self::Member => "member",
             Self::Removed => "removed",
+            Self::Left => "left",
         }
     }
 
@@ -138,6 +133,7 @@ impl MemberState {
             "pending" => Self::Pending,
             "member" => Self::Member,
             "removed" => Self::Removed,
+            "left" => Self::Left,
             _ => return None,
         })
     }
@@ -157,7 +153,7 @@ pub struct Room {
     pub id: RoomId,
     pub name: String,
     pub state: RoomState,
-    /// Our own access level, once known.
+    /// Our own role, while we are a member.
     pub access: Option<Access>,
     /// Number of current members (including us).
     pub members: u32,
@@ -240,7 +236,7 @@ pub enum Event {
     Message { message: Message },
     /// We were admitted to a room we were joining.
     RoomJoined { room: RoomRef },
-    /// A manager removed us from a room.
+    /// The owner removed us from a room.
     RoomEjected { room: RoomRef },
     /// A room's member list or names changed.
     MembersChanged { room: RoomRef },
@@ -318,10 +314,11 @@ mod tests {
             MemberState::Pending,
             MemberState::Member,
             MemberState::Removed,
+            MemberState::Left,
         ] {
             assert_eq!(MemberState::parse(state.as_str()), Some(state));
         }
-        for access in [Access::Pull, Access::Read, Access::Write, Access::Manage] {
+        for access in [Access::Member, Access::Owner] {
             assert_eq!(Access::parse(access.as_str()), Some(access));
         }
     }

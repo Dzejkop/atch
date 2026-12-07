@@ -1,7 +1,7 @@
 //! Chunking and reassembly rules for files sent inside rooms.
 //!
 //! A file of `size` bytes is split into `ceil(size / CHUNK_SIZE)` chunks (at least one, so an
-//! empty file is a single empty chunk). Each chunk becomes one p2panda operation. The
+//! empty file is a single empty chunk). Each chunk becomes one encrypted room message. The
 //! receiver stores chunks as they arrive and only delivers the message once every chunk is
 //! present and the BLAKE3 hash of the concatenation matches the hash announced in the first
 //! chunk, so a message never refers to a partial or corrupted file.
@@ -21,9 +21,8 @@ pub const CHUNK_SIZE: usize = 256 * 1024;
 
 /// Largest file atch will send.
 ///
-/// Deliberately small: p2panda 0.8.2 keeps every encrypted message of a room inside one
-/// serialized state blob that is rewritten on each operation (see README, "p2panda sharp
-/// edges"), so every byte sent makes all later operations in that room slower.
+/// Deliberately small: every chunk stays in the sender's room log forever and is synced to
+/// (and stored by) every member, including members who join later and cannot read it.
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
 
 /// Most chunks a file can have.

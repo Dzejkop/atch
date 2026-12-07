@@ -12,7 +12,7 @@
 //! | 2 | usage error / invalid argument / ambiguous target |
 //! | 3 | timeout (`recv --timeout`, `room join --timeout`) |
 //! | 4 | not found (room, member, message) |
-//! | 5 | not permitted (not a manager, not admitted yet, removed) |
+//! | 5 | not permitted (not the owner, not admitted yet, removed) |
 //! | 6 | daemon unavailable (could not start or reach it) |
 //! | 7 | not initialised (run `atch init`) |
 
@@ -28,9 +28,10 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::home::Home;
+use crate::identity::Identity;
 use crate::ids::MemberId;
 use crate::model::{DaemonStatus, Message, Status, clean_name};
-use crate::node::{Identity, NetworkConfig};
+use crate::node::NetworkConfig;
 use crate::rpc::{Client, ClientError, ErrorKind};
 use duration::parse_duration;
 use output::Output;
@@ -397,7 +398,7 @@ async fn init(home: &Home, name: Option<String>, out: Output) -> Result<(), CliE
         }
         None => {
             let name = name.unwrap_or_else(default_name);
-            let identity = Identity::generate(name);
+            let identity = Identity::generate(name).map_err(error)?;
             identity.save(&path).map_err(error)?;
             (identity, true)
         }

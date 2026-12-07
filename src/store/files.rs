@@ -9,10 +9,10 @@
 //! Callers validate shapes (lengths, indexes) with [`crate::files`] before staging; this module
 //! enforces the per-sender caps and the author binding.
 
-use sqlx::Row;
 use sqlx::sqlite::SqliteConnection;
+use sqlx::{Connection, Row};
 
-use super::{Store, StoreError, parse};
+use super::{Store, StoreError, Tx, parse};
 use crate::files::{Announced, MAX_PENDING_BYTES, MAX_PENDING_TRANSFERS};
 use crate::ids::{MemberId, MessageId, RoomId};
 
@@ -48,17 +48,17 @@ pub enum Staged {
     OverLimit,
 }
 
-impl Store {
+impl Tx {
     /// Records a file's start and its first chunk, and discards staged chunks of this file
     /// that are not from `file.author` or do not fit the announcement. `file.announced` must
     /// have been checked already.
     pub async fn begin_file(
-        &self,
+        &mut self,
         file: &IncomingFile,
         first_chunk: &[u8],
         now_ms: u64,
     ) -> Result<Staged, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.tx.begin().await?;
         let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM incoming_files WHERE id = ?")
             .bind(file.id.to_hex())
             .fetch_optional(&mut *tx)
@@ -106,11 +106,11 @@ impl Store {
     /// Stages a continuation chunk (idempotent). If its file is not known yet, it counts as a
     /// pending transfer of its author.
     pub async fn stage_chunk(
-        &self,
+        &mut self,
         chunk: &NewChunk<'_>,
         now_ms: u64,
     ) -> Result<Staged, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.tx.begin().await?;
         let known: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM file_chunks WHERE file_id = ? AND author = ? AND idx = ?",
         )
@@ -135,10 +135,13 @@ impl Store {
         Ok(Staged::Stored)
     }
 
-    pub async fn incoming_file(&self, id: MessageId) -> Result<Option<IncomingFile>, StoreError> {
+    pub async fn incoming_file(
+        &mut self,
+        id: MessageId,
+    ) -> Result<Option<IncomingFile>, StoreError> {
         let Some(row) = sqlx::query("SELECT * FROM incoming_files WHERE id = ?")
             .bind(id.to_hex())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.tx)
             .await?
         else {
             return Ok(None);
@@ -168,27 +171,27 @@ impl Store {
     }
 
     /// Number of chunks of a started file stored from its author.
-    pub async fn chunk_count(&self, file: MessageId) -> Result<u32, StoreError> {
+    pub async fn chunk_count(&mut self, file: MessageId) -> Result<u32, StoreError> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM file_chunks c JOIN incoming_files f
                ON f.id = c.file_id AND f.author = c.author
              WHERE c.file_id = ?",
         )
         .bind(file.to_hex())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.tx)
         .await?;
         Ok(count as u32)
     }
 
     /// A started file's chunks from its author, ordered by index.
-    pub async fn chunks(&self, file: MessageId) -> Result<Vec<Vec<u8>>, StoreError> {
+    pub async fn chunks(&mut self, file: MessageId) -> Result<Vec<Vec<u8>>, StoreError> {
         let rows = sqlx::query(
             "SELECT c.data FROM file_chunks c JOIN incoming_files f
                ON f.id = c.file_id AND f.author = c.author
              WHERE c.file_id = ? ORDER BY c.idx",
         )
         .bind(file.to_hex())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.tx)
         .await?;
         rows.into_iter()
             .map(|row| row.try_get("data").map_err(StoreError::from))
@@ -196,20 +199,20 @@ impl Store {
     }
 
     /// Drops a file's partial state (after completion or rejection).
-    pub async fn delete_incoming(&self, file: MessageId) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await?;
+    pub async fn delete_incoming(&mut self, file: MessageId) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM file_chunks WHERE file_id = ?")
             .bind(file.to_hex())
-            .execute(&mut *tx)
+            .execute(&mut *self.tx)
             .await?;
         sqlx::query("DELETE FROM incoming_files WHERE id = ?")
             .bind(file.to_hex())
-            .execute(&mut *tx)
+            .execute(&mut *self.tx)
             .await?;
-        tx.commit().await?;
         Ok(())
     }
+}
 
+impl Store {
     /// Drops unfinished files and chunks without a start whose last part arrived before
     /// `cutoff_ms`. Returns how many files and chunks were dropped.
     pub async fn expire_incomplete_files(&self, cutoff_ms: u64) -> Result<u64, StoreError> {
@@ -380,20 +383,27 @@ mod tests {
         let tail = [2u8; 3];
 
         // Before the start: mallory stages a chunk with the real index, and a wrong-length one.
-        let staged = store
-            .stage_chunk(&chunk(&file, MALLORY, 1, &[9; 3]), 10)
-            .await;
-        assert_eq!(staged.unwrap(), Staged::Stored);
-        let staged = store.stage_chunk(&chunk(&file, ALICE, 1, &tail), 10).await;
-        assert_eq!(staged.unwrap(), Staged::Stored, "same index, other author");
+        let staged = with_tx(&store, async |tx| {
+            tx.stage_chunk(&chunk(&file, MALLORY, 1, &[9; 3]), 10).await
+        })
+        .await;
+        assert_eq!(staged, Staged::Stored);
+        let staged = with_tx(&store, async |tx| {
+            tx.stage_chunk(&chunk(&file, ALICE, 1, &tail), 10).await
+        })
+        .await;
+        assert_eq!(staged, Staged::Stored, "same index, other author");
 
         assert_eq!(
-            store.begin_file(&file, &full, 20).await.unwrap(),
+            with_tx(&store, async |tx| tx.begin_file(&file, &full, 20).await).await,
             Staged::Stored
         );
-        assert_eq!(store.chunk_count(file.id).await.unwrap(), 2);
         assert_eq!(
-            store.chunks(file.id).await.unwrap(),
+            with_tx(&store, async |tx| tx.chunk_count(file.id).await).await,
+            2
+        );
+        assert_eq!(
+            with_tx(&store, async |tx| tx.chunks(file.id).await).await,
             vec![full, tail.to_vec()]
         );
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_chunks")
@@ -408,20 +418,20 @@ mod tests {
         let (_dir, store) = store().await;
         let room = room(&store, 1, "r").await;
         let file = start(7, room, ALICE, CHUNK_SIZE as u64 + 3);
-        store
-            .stage_chunk(&chunk(&file, ALICE, 1, &[2; 4]), 10)
-            .await
-            .unwrap();
-        store
-            .stage_chunk(&chunk(&file, ALICE, 5, &[2; 3]), 10)
-            .await
-            .unwrap();
-        store
-            .begin_file(&file, &vec![1; CHUNK_SIZE], 20)
-            .await
-            .unwrap();
+        with_tx(&store, async |tx| {
+            tx.stage_chunk(&chunk(&file, ALICE, 1, &[2; 4]), 10).await
+        })
+        .await;
+        with_tx(&store, async |tx| {
+            tx.stage_chunk(&chunk(&file, ALICE, 5, &[2; 3]), 10).await
+        })
+        .await;
+        with_tx(&store, async |tx| {
+            tx.begin_file(&file, &vec![1; CHUNK_SIZE], 20).await
+        })
+        .await;
         assert_eq!(
-            store.chunk_count(file.id).await.unwrap(),
+            with_tx(&store, async |tx| tx.chunk_count(file.id).await).await,
             1,
             "only the start's chunk"
         );
@@ -436,38 +446,50 @@ mod tests {
         for id in 0..MAX_PENDING_TRANSFERS as u8 {
             let file = start(id, room, MALLORY, big);
             assert_eq!(
-                store.begin_file(&file, &[0; 1], 1).await.unwrap(),
+                with_tx(&store, async |tx| tx.begin_file(&file, &[0; 1], 1).await).await,
                 Staged::Stored
             );
         }
         let one_more = start(100, room, MALLORY, big);
         assert_eq!(
-            store.begin_file(&one_more, &[0; 1], 1).await.unwrap(),
+            with_tx(&store, async |tx| tx
+                .begin_file(&one_more, &[0; 1], 1)
+                .await)
+            .await,
             Staged::OverLimit
         );
         let orphan = chunk(&one_more, MALLORY, 1, &[0; 10]);
         assert_eq!(
-            store.stage_chunk(&orphan, 1).await.unwrap(),
+            with_tx(&store, async |tx| tx.stage_chunk(&orphan, 1).await).await,
             Staged::OverLimit
         );
         // Chunks of an already started transfer, other senders and other rooms are unaffected.
         let first = start(0, room, MALLORY, big);
         let more = chunk(&first, MALLORY, 1, &[0; 10]);
-        assert_eq!(store.stage_chunk(&more, 1).await.unwrap(), Staged::Stored);
+        assert_eq!(
+            with_tx(&store, async |tx| tx.stage_chunk(&more, 1).await).await,
+            Staged::Stored
+        );
         let theirs = start(101, room, ALICE, big);
         assert_eq!(
-            store.begin_file(&theirs, &[0; 1], 1).await.unwrap(),
+            with_tx(&store, async |tx| tx.begin_file(&theirs, &[0; 1], 1).await).await,
             Staged::Stored
         );
         let elsewhere = start(102, other_room, MALLORY, big);
         assert_eq!(
-            store.begin_file(&elsewhere, &[0; 1], 1).await.unwrap(),
+            with_tx(&store, async |tx| tx
+                .begin_file(&elsewhere, &[0; 1], 1)
+                .await)
+            .await,
             Staged::Stored
         );
         // Finishing (or dropping) a transfer frees a slot.
-        store.delete_incoming(first.id).await.unwrap();
+        with_tx(&store, async |tx| tx.delete_incoming(first.id).await).await;
         assert_eq!(
-            store.begin_file(&one_more, &[0; 1], 1).await.unwrap(),
+            with_tx(&store, async |tx| tx
+                .begin_file(&one_more, &[0; 1], 1)
+                .await)
+            .await,
             Staged::Stored
         );
     }
@@ -485,14 +507,17 @@ mod tests {
         let mut index = 0u32;
         while stored + CHUNK_SIZE as u64 <= MAX_PENDING_BYTES {
             let part = chunk(&file, MALLORY, index, &full);
-            assert_eq!(store.stage_chunk(&part, 1).await.unwrap(), Staged::Stored);
+            assert_eq!(
+                with_tx(&store, async |tx| tx.stage_chunk(&part, 1).await).await,
+                Staged::Stored
+            );
             stored += CHUNK_SIZE as u64;
             index += 1;
         }
         assert!(stored > per_transfer);
         let part = chunk(&file, MALLORY, index, &full);
         assert_eq!(
-            store.stage_chunk(&part, 1).await.unwrap(),
+            with_tx(&store, async |tx| tx.stage_chunk(&part, 1).await).await,
             Staged::OverLimit
         );
     }
@@ -505,27 +530,40 @@ mod tests {
         let fresh = start(2, room, ALICE, CHUNK_SIZE as u64 + 1);
         let orphan_old = start(3, room, MALLORY, 0);
         let orphan_fresh = start(4, room, MALLORY, 0);
-        store
-            .begin_file(&old, &vec![0; CHUNK_SIZE], 100)
-            .await
-            .unwrap();
-        store
-            .begin_file(&fresh, &vec![0; CHUNK_SIZE], 1_000)
-            .await
-            .unwrap();
-        store
-            .stage_chunk(&chunk(&orphan_old, MALLORY, 1, &[0; 1]), 100)
-            .await
-            .unwrap();
-        store
-            .stage_chunk(&chunk(&orphan_fresh, MALLORY, 1, &[0; 1]), 1_000)
-            .await
-            .unwrap();
+        with_tx(&store, async |tx| {
+            tx.begin_file(&old, &vec![0; CHUNK_SIZE], 100).await
+        })
+        .await;
+        with_tx(&store, async |tx| {
+            tx.begin_file(&fresh, &vec![0; CHUNK_SIZE], 1_000).await
+        })
+        .await;
+        with_tx(&store, async |tx| {
+            tx.stage_chunk(&chunk(&orphan_old, MALLORY, 1, &[0; 1]), 100)
+                .await
+        })
+        .await;
+        with_tx(&store, async |tx| {
+            tx.stage_chunk(&chunk(&orphan_fresh, MALLORY, 1, &[0; 1]), 1_000)
+                .await
+        })
+        .await;
 
         assert_eq!(store.expire_incomplete_files(500).await.unwrap(), 3);
-        assert!(store.incoming_file(old.id).await.unwrap().is_none());
-        assert!(store.incoming_file(fresh.id).await.unwrap().is_some());
-        assert_eq!(store.chunk_count(fresh.id).await.unwrap(), 1);
+        assert!(
+            with_tx(&store, async |tx| tx.incoming_file(old.id).await)
+                .await
+                .is_none()
+        );
+        assert!(
+            with_tx(&store, async |tx| tx.incoming_file(fresh.id).await)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            with_tx(&store, async |tx| tx.chunk_count(fresh.id).await).await,
+            1
+        );
         let left: Vec<String> =
             sqlx::query_scalar("SELECT file_id FROM file_chunks ORDER BY file_id")
                 .fetch_all(&store.pool)

@@ -26,7 +26,7 @@ atch --json status                   # id, name, daemon state, rooms
 
 ```bash
 atch --json room create ops
-# {"room":{"id":"7f3b…","name":"ops","state":"joined","access":"manage","members":1,"unread":0},
+# {"room":{"id":"7f3b…","name":"ops","state":"joined","access":"owner","members":1,"unread":0},
 #  "invite":{"code":"atch1p45v…","room":{"id":"7f3b…","name":"ops"},"expires_at_ms":…,"uses":1}}
 atch --json room invite ops --ttl 2h --uses 3    # another code: {"code":"atch1…",…}
 ```
@@ -35,8 +35,9 @@ Give the code to the other party over a private channel. **The code holds a bear
 secret**: whoever presents it while that invite is live (not expired, uses left; defaults
 `--ttl 1h --uses 1`) is admitted automatically. Once it expired or was used up it admits
 nobody. Even then it still reveals the room id, which lets its holder sync the room's
-ciphertext and membership metadata (not read it), so do not post codes publicly. Only room
-managers (the creator) can invite.
+ciphertext and membership metadata (not read it), so do not post codes publicly. Only the
+room's **owner** (its creator) can invite, admit and remove; for anyone else these fail with
+`not_permitted` (exit 5).
 
 ## Join a room
 
@@ -48,7 +49,11 @@ If the code is used up or expired, the join request waits: the inviter sees it i
 `atch room pending ops` and can run `atch room admit ops <member>`. A timed-out join keeps
 waiting in the background (`room list` shows `"state":"joining"`); running the same
 `room join` again is safe. If you were removed (`"state":"ejected"`), `room join` with a new
-code asks to come back, but a manager has to `room admit` you by hand.
+code asks to come back, but the owner has to `room admit` you by hand. After `room leave`,
+`room join` with a code from the owner brings you back.
+
+You can read only messages sent after you were added: earlier history in the room stays
+unreadable to you.
 
 ## Send and receive (the main loop)
 
@@ -103,8 +108,10 @@ save` refuses to overwrite an existing file (or anything at the target name, suc
 ```bash
 atch --json room list                       # [{"id","name","state","access","members","unread"}]
 atch --json room members ops                # [{"id","name","state","access","me"}]
-atch --json room remove ops bob             # managers only; bob cannot read later messages
-atch --json room leave ops                  # stop syncing locally (others still list you)
+atch --json room pending ops                # knocks waiting for a manual `room admit`
+atch --json room admit ops carol            # owner only
+atch --json room remove ops bob             # owner only; bob cannot read later messages
+atch --json room leave ops                  # leave: the others stop encrypting to you
 ```
 
 `<room>` is a room name or (a unique prefix of) its id. `<member>` is a display name or
@@ -112,7 +119,15 @@ atch --json room leave ops                  # stop syncing locally (others still
 point at exactly one candidate, and anything ambiguous (two members named alike, or a name
 that is also a prefix of someone else's id) fails with exit code 2 - use the full id.
 Names that look like hex ids (8+ hex characters) are refused.
-Room states: `joining`, `joined`, `ejected` (you were removed), `left`.
+Room states: `joining`, `joined`, `ejected` (you were removed), `left`. A room's `access` is
+`owner` (you created it) or `member`. Member states: `pending` (knocked, not admitted),
+`member`, `removed`, `left`.
+
+Security in short: contents are end-to-end encrypted to the members at send time (Olm +
+XChaCha20-Poly1305); membership (who is in the room, adds, removals) is visible to anyone
+who knows the room id; the owner is trusted with membership and members' keys; removal takes
+effect for each sender once it has seen it. See the README, "Security properties and
+limits".
 
 ## Daemon
 
@@ -134,6 +149,6 @@ change them.
 | 2 | `invalid_argument` | bad arguments, bad invite code, ambiguous target |
 | 3 | `timeout` | `recv`/`room join` waited `--timeout` without result |
 | 4 | `not_found` | unknown room/member/message |
-| 5 | `not_permitted` | not a manager, not admitted yet, removed from room |
+| 5 | `not_permitted` | not the owner, not admitted yet, removed from room |
 | 6 | `daemon_unavailable` | daemon could not be started or reached |
 | 7 | `not_initialized` | run `atch init` first |

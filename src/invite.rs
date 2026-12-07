@@ -1,20 +1,22 @@
 //! The pasteable invite code.
 //!
 //! An invite code carries everything a joiner needs to find the room and to be admitted: the
-//! room id, a random per-invite **secret**, the inviter's room name, the node ids of the
-//! inviter (first) and a few other members to use as bootstrap peers, and the relay URLs they
-//! use.
+//! room's owner and nonce (the room id is derived from both, so a code cannot name a different
+//! owner for an existing room), a random per-invite **secret**, the inviter's room name, the
+//! node ids of the inviter (first) and a few other members to use as bootstrap peers, and the
+//! relay URLs they use.
 //!
-//! Admission is bound to the secret: the joiner publishes a signed *knock* on a topic derived
-//! from it ([`InviteSecret::id`]), and the inviter's daemon, which listens on that topic only
-//! while the invite is unexpired and has uses left, admits the knock's author. Only someone who
+//! Admission is bound to the secret: the joiner publishes a signed *knock* (carrying its
+//! encryption keys) on a topic derived from it ([`InviteSecret::id`]), and the inviter's daemon,
+//! which listens on that topic until the invite expires, admits the knock's author while the
+//! invite has uses left (later knocks become join requests for `room admit`). Only someone who
 //! holds the code can derive the topic, so the code is a bearer capability *until it expires or
-//! is used up*. The room id inside it stays useful metadata after that (see the README).
+//! is used up*. The room id it reveals stays useful metadata after that (see the README).
 //!
 //! Format: `atch1` followed by unpadded lowercase base32 of
 //!
 //! ```text
-//! room_id[32] | secret[32] | n_peers u8 | peer[32]* | name_len u8 | name | n_relays u8 |
+//! owner[32] | nonce[32] | secret[32] | n_peers u8 | peer[32]* | name_len u8 | name | n_relays u8 |
 //! (len u16be | url)* | blake3(..)[0..4]
 //! ```
 //!
@@ -74,7 +76,10 @@ impl fmt::Debug for InviteSecret {
 /// Decoded invite contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteCode {
-    pub room: RoomId,
+    /// The room's owner (and only admin).
+    pub owner: MemberId,
+    /// The owner's random nonce for the room; see [`RoomId::derive`].
+    pub nonce: [u8; 32],
     pub secret: InviteSecret,
     /// The room's name on the inviter's side; used as the default local name.
     pub name: String,
@@ -102,6 +107,11 @@ pub enum InviteError {
 }
 
 impl InviteCode {
+    /// The room this code is for.
+    pub fn room(&self) -> RoomId {
+        RoomId::derive(self.owner, &self.nonce)
+    }
+
     /// Renders the pasteable code.
     pub fn encode(&self) -> Result<String, InviteError> {
         if self.name.len() > MAX_NAME_LEN {
@@ -114,8 +124,9 @@ impl InviteCode {
             return Err(InviteError::TooLong("relays"));
         }
 
-        let mut bytes = Vec::with_capacity(160);
-        bytes.extend_from_slice(self.room.as_bytes());
+        let mut bytes = Vec::with_capacity(200);
+        bytes.extend_from_slice(self.owner.as_bytes());
+        bytes.extend_from_slice(&self.nonce);
         bytes.extend_from_slice(&self.secret.0);
         bytes.push(self.peers.len() as u8);
         for peer in &self.peers {
@@ -156,7 +167,8 @@ impl InviteCode {
         }
 
         let mut reader = Reader(payload);
-        let room = RoomId::from_bytes(reader.array()?);
+        let owner = MemberId::from_bytes(reader.array()?);
+        let nonce = reader.array()?;
         let secret = InviteSecret(reader.array()?);
         let n_peers = reader.byte()? as usize;
         let peers = (0..n_peers)
@@ -176,7 +188,8 @@ impl InviteCode {
         }
 
         Ok(Self {
-            room,
+            owner,
+            nonce,
             secret,
             name,
             peers,
@@ -216,7 +229,8 @@ mod tests {
 
     fn sample() -> InviteCode {
         InviteCode {
-            room: RoomId::from_bytes([7; 32]),
+            owner: MemberId::from_bytes([1; 32]),
+            nonce: [7; 32],
             secret: InviteSecret::from_bytes([5; 32]),
             name: "ops-room".into(),
             peers: vec![MemberId::from_bytes([1; 32]), MemberId::from_bytes([2; 32])],
@@ -235,6 +249,7 @@ mod tests {
         );
         assert_eq!(InviteCode::decode(&code).unwrap(), invite);
         assert_eq!(InviteCode::decode(&format!("  {code}\n")).unwrap(), invite);
+        assert_eq!(invite.room(), RoomId::derive(invite.owner, &invite.nonce));
     }
 
     #[test]

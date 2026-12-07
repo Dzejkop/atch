@@ -7,8 +7,8 @@ use std::time::Duration;
 use common::{Peer, network};
 
 /// A code that expired is worthless, even while a fresh invite (meant for someone else) for
-/// the same room has uses left: the old holder is listed as pending and the fresh invite still
-/// admits its intended joiner.
+/// the same room has uses left: the owner no longer listens on the old code's topic, so its
+/// holder is neither admitted nor listed, and the fresh invite still admits its intended joiner.
 #[tokio::test(flavor = "multi_thread")]
 async fn expired_code_neither_admits_nor_spends_a_fresh_invite() {
     let net = network();
@@ -24,10 +24,7 @@ async fn expired_code_neither_admits_nor_spends_a_fresh_invite() {
         .fails(&["room", "join", &old, "--timeout", "5s"], 3)
         .await;
     assert_eq!(err["error"]["kind"], "timeout");
-    // Carol's key bundle did reach alice: before invites were bound to a secret, this was
-    // enough to spend the fresh invite on her.
     let carol_id = carol.id().await;
-    alice.wait_listed("pending", "ops", &carol_id).await;
 
     let room = dave.join(&fresh).await;
     assert_eq!(room["state"], "joined");
@@ -35,6 +32,7 @@ async fn expired_code_neither_admits_nor_spends_a_fresh_invite() {
     let members = alice.member_ids("members", "ops").await;
     assert_eq!(members.len(), 2, "alice and dave");
     assert!(!members.contains(&carol_id));
+    assert!(!alice.member_ids("pending", "ops").await.contains(&carol_id));
     assert_eq!(carol.room_state("ops").await, "joining");
 }
 

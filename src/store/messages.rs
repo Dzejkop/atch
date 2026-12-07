@@ -5,9 +5,9 @@
 //! position for the same reason. Our own messages are stored already read.
 
 use sqlx::Row;
-use sqlx::sqlite::SqliteRow;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
-use super::{Store, StoreError, now_ms, parse};
+use super::{Store, StoreError, Tx, now_ms, parse};
 use crate::ids::{MemberId, MessageId, RoomId};
 use crate::model::{FileInfo, MemberRef, Message, RoomRef};
 
@@ -38,9 +38,12 @@ macro_rules! select_messages {
     };
 }
 
-impl Store {
+impl Tx {
     /// Stores a message unless it is already known; returns it only if it was new.
-    pub async fn insert_message(&self, new: &NewMessage) -> Result<Option<Message>, StoreError> {
+    pub async fn insert_message(
+        &mut self,
+        new: &NewMessage,
+    ) -> Result<Option<Message>, StoreError> {
         let result = sqlx::query(
             "INSERT INTO messages
                 (id, room_id, author, sent_at, received_at, text, file_name, file_size,
@@ -58,20 +61,19 @@ impl Store {
         .bind(new.file.as_ref().map(|f| f.size as i64))
         .bind(new.file.as_ref().map(|f| f.blake3.clone()))
         .bind(new.author == self.me)
-        .execute(&self.pool)
+        .execute(&mut *self.tx)
         .await?;
         if result.rows_affected() == 0 {
             return Ok(None);
         }
-        self.message(new.id).await
+        message(&mut self.tx, self.me, new.id).await
     }
+}
 
+impl Store {
     pub async fn message(&self, id: MessageId) -> Result<Option<Message>, StoreError> {
-        let row = sqlx::query(select_messages!("WHERE g.id = ?"))
-            .bind(id.to_hex())
-            .fetch_optional(&self.pool)
-            .await?;
-        row.map(|row| self.to_message(row)).transpose()
+        let mut conn = self.pool.acquire().await?;
+        message(&mut conn, self.me, id).await
     }
 
     /// Unread messages from others (optionally in one room), oldest arrival first, at most
@@ -97,7 +99,7 @@ impl Store {
         .await?;
         let messages = rows
             .into_iter()
-            .map(|row| self.to_message(row))
+            .map(|row| to_message(row, self.me))
             .collect::<Result<Vec<_>, _>>()?;
         if !peek {
             for message in &messages {
@@ -145,7 +147,7 @@ impl Store {
         .await?;
         let mut messages = rows
             .into_iter()
-            .map(|row| self.to_message(row))
+            .map(|row| to_message(row, self.me))
             .collect::<Result<Vec<_>, _>>()?;
         messages.reverse();
         Ok(messages)
@@ -158,41 +160,57 @@ impl Store {
             .await?;
         ids.into_iter().map(|id| parse("messages.id", id)).collect()
     }
+}
 
-    fn to_message(&self, row: SqliteRow) -> Result<Message, StoreError> {
-        let author: MemberId = parse("messages.author", row.try_get("author")?)?;
-        let file_name: Option<String> = row.try_get("file_name")?;
-        let file = match file_name {
-            Some(name) => Some(FileInfo {
-                name,
-                size: row.try_get::<i64, _>("file_size")? as u64,
-                blake3: row.try_get("file_hash")?,
-            }),
-            None => None,
-        };
-        Ok(Message {
-            id: parse("messages.id", row.try_get("id")?)?,
-            room: RoomRef {
-                id: parse("messages.room_id", row.try_get("room_id")?)?,
-                name: row.try_get("room_name")?,
-            },
-            author: MemberRef {
-                id: author,
-                name: row.try_get("author_name")?,
-            },
-            mine: author == self.me,
-            sent_at_ms: row.try_get::<i64, _>("sent_at")? as u64,
-            received_at_ms: row.try_get::<i64, _>("received_at")? as u64,
-            text: row.try_get("text")?,
-            file,
-        })
-    }
+async fn message(
+    conn: &mut SqliteConnection,
+    me: MemberId,
+    id: MessageId,
+) -> Result<Option<Message>, StoreError> {
+    let row = sqlx::query(select_messages!("WHERE g.id = ?"))
+        .bind(id.to_hex())
+        .fetch_optional(&mut *conn)
+        .await?;
+    row.map(|row| to_message(row, me)).transpose()
+}
+
+fn to_message(row: SqliteRow, me: MemberId) -> Result<Message, StoreError> {
+    let author: MemberId = parse("messages.author", row.try_get("author")?)?;
+    let file_name: Option<String> = row.try_get("file_name")?;
+    let file = match file_name {
+        Some(name) => Some(FileInfo {
+            name,
+            size: row.try_get::<i64, _>("file_size")? as u64,
+            blake3: row.try_get("file_hash")?,
+        }),
+        None => None,
+    };
+    Ok(Message {
+        id: parse("messages.id", row.try_get("id")?)?,
+        room: RoomRef {
+            id: parse("messages.room_id", row.try_get("room_id")?)?,
+            name: row.try_get("room_name")?,
+        },
+        author: MemberRef {
+            id: author,
+            name: row.try_get("author_name")?,
+        },
+        mine: author == me,
+        sent_at_ms: row.try_get::<i64, _>("sent_at")? as u64,
+        received_at_ms: row.try_get::<i64, _>("received_at")? as u64,
+        text: row.try_get("text")?,
+        file,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    async fn insert(store: &Store, new: NewMessage) -> Option<Message> {
+        with_tx(store, async |tx| tx.insert_message(&new).await).await
+    }
 
     fn text(id: u8, room: RoomId, author: MemberId) -> NewMessage {
         sent_at(id, room, author, 1_000 * u64::from(id))
@@ -214,20 +232,8 @@ mod tests {
         let (_dir, store) = store().await;
         let room = room(&store, 1, "r").await;
         let other = MemberId::from_bytes([1; 32]);
-        assert!(
-            store
-                .insert_message(&text(1, room, other))
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .insert_message(&text(1, room, other))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(insert(&store, text(1, room, other)).await.is_some());
+        assert!(insert(&store, text(1, room, other)).await.is_none());
         assert_eq!(store.list_messages(room, 10, None).await.unwrap().len(), 1);
     }
 
@@ -239,9 +245,9 @@ mod tests {
         let other = MemberId::from_bytes([1; 32]);
         let me = store.me();
 
-        store.insert_message(&text(1, r1, other)).await.unwrap();
-        store.insert_message(&text(2, r1, me)).await.unwrap();
-        store.insert_message(&text(3, r2, other)).await.unwrap();
+        insert(&store, text(1, r1, other)).await;
+        insert(&store, text(2, r1, me)).await;
+        insert(&store, text(3, r2, other)).await;
 
         let peeked = store.take_unread(None, true, None).await.unwrap();
         assert_eq!(peeked.len(), 2, "own messages are never unread");
@@ -263,10 +269,7 @@ mod tests {
 
         // A late-arriving message that was *sent* long before everything read so far is still
         // delivered: the cursor is about arrival, not the sender's clock.
-        store
-            .insert_message(&sent_at(4, r1, other, 1))
-            .await
-            .unwrap();
+        insert(&store, sent_at(4, r1, other, 1)).await;
         let late = store.take_unread(None, false, None).await.unwrap();
         assert_eq!(late.len(), 1);
         assert_eq!(late[0].text.as_deref(), Some("m4"));
@@ -281,7 +284,7 @@ mod tests {
         for id in 1..=40 {
             // Sent in reverse, so arrival order differs from the sender's clock.
             let message = sent_at(id, room, other, 100 - u64::from(id));
-            store.insert_message(&message).await.unwrap();
+            insert(&store, message).await;
         }
         let takers = (0..8).map(|_| {
             let store = store.clone();
@@ -325,7 +328,7 @@ mod tests {
         let room = room(&store, 1, "r").await;
         let other = MemberId::from_bytes([1; 32]);
         for id in 1..=5 {
-            store.insert_message(&text(id, room, other)).await.unwrap();
+            insert(&store, text(id, room, other)).await;
         }
         let last_two = store.list_messages(room, 2, None).await.unwrap();
         assert_eq!(

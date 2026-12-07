@@ -1,34 +1,49 @@
-//! Turning node events into database state.
+//! Dispatching node events, and room lifecycle: joining, being removed, leaving, announcing
+//! our name.
 //!
-//! Every handler is idempotent: p2panda replays unacknowledged operations after a restart
-//! and may deliver an operation more than once. An operation is acknowledged only after it was
+//! Every handler is idempotent: p2panda replays unacknowledged operations after a restart and
+//! may deliver an operation more than once. An operation is acknowledged only after it was
 //! applied (see [`super::Daemon::process_node_events`]), so a crash in between means a replay,
 //! never a loss. Handlers return an error only for failures that must stop the daemon (the
-//! database or the file store); network-side failures (publishing, admitting) are logged and
-//! retried by later events.
+//! database, the file store, corrupted keys); network-side failures (publishing, admitting) are
+//! logged and retried by later events.
 
 use std::io;
+use std::sync::PoisonError;
+use std::time::Duration;
 
 use thiserror::Error;
 use tracing::{info, warn};
 
 use super::{Daemon, DaemonError};
-use crate::ids::{MemberId, MessageId, RoomId};
-use crate::model::{Access, Event, MemberState, RoomRef, RoomState, clean_name};
+use crate::crypto::CryptoError;
+use crate::ids::RoomId;
+use crate::model::{Event, MemberState, RoomRef, RoomState};
 use crate::node::{Ack, NodeError, NodeEvent};
 use crate::rpc::{ErrorKind, RpcError};
-use crate::store::{NewMessage, StoreError, now_ms};
-use crate::wire::Wire;
+use crate::store::{StoreError, now_ms};
+use crate::wire::{Wire, WireError};
 
-/// Failures while applying a node event or announcing our name.
+/// How long the announcer waits for more membership changes before announcing.
+const ANNOUNCE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Failures while applying a node event, or while sending.
 #[derive(Debug, Error)]
 pub(super) enum EventError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Node(#[from] NodeError),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error(transparent)]
+    Wire(#[from] WireError),
     #[error("cannot store file: {0}")]
     Io(#[from] io::Error),
+    #[error("not permitted: {0}")]
+    NotPermitted(String),
+    #[error("timed out waiting for our own operation to be processed")]
+    Stalled,
 }
 
 impl From<EventError> for RpcError {
@@ -36,7 +51,8 @@ impl From<EventError> for RpcError {
         match err {
             EventError::Store(err) => err.into(),
             EventError::Node(err) => err.into(),
-            EventError::Io(err) => RpcError::new(ErrorKind::Internal, err.to_string()),
+            EventError::NotPermitted(message) => RpcError::new(ErrorKind::NotPermitted, message),
+            other => RpcError::new(ErrorKind::Internal, other.to_string()),
         }
     }
 }
@@ -44,12 +60,8 @@ impl From<EventError> for RpcError {
 /// The acknowledgement of an event that carries one, once it has been applied.
 pub(super) fn into_ack(event: NodeEvent) -> Option<Ack> {
     match event {
-        NodeEvent::Message { ack, .. } | NodeEvent::Knock { ack, .. } => Some(ack),
-        NodeEvent::KeyBundle { .. }
-        | NodeEvent::Joined { .. }
-        | NodeEvent::Members { .. }
-        | NodeEvent::Ejected { .. }
-        | NodeEvent::Synced { .. } => None,
+        NodeEvent::Operation { ack, .. } | NodeEvent::Knock { ack, .. } => Some(ack),
+        NodeEvent::Synced { .. } => None,
     }
 }
 
@@ -58,11 +70,12 @@ impl Daemon {
     /// invites of rooms we are joining.
     pub(super) async fn open_rooms(&self) -> Result<(), DaemonError> {
         let rows = self.store.room_rows().await?;
+        let keys = self.olm.lock().await.keys();
         for row in rows.into_iter().filter(|row| row.state.is_active()) {
             self.node.open_room(row.id).await?;
             if row.state == RoomState::Joining
                 && let Some(invite) = row.join_invite
-                && let Err(err) = self.node.knock(invite, row.id).await
+                && let Err(err) = self.node.knock(invite, row.id, keys).await
             {
                 warn!(room = %row.id.short(), "cannot knock again: {err}");
             }
@@ -70,35 +83,54 @@ impl Daemon {
         Ok(())
     }
 
-    /// Applies one event to the database (and, for admission, to the node). Safe to repeat.
+    /// Picks up work a previous run left unfinished: our unpublished messages and parked
+    /// messages whose authors are members by now. Failures are logged; the work stays queued.
+    pub(super) async fn resume(&self) {
+        if let Err(err) = self.flush_outbox().await {
+            warn!("cannot publish queued messages: {err}");
+        }
+        match self.store.room_rows().await {
+            Ok(rows) => {
+                for row in rows {
+                    if let Err(err) = self.drain_parked(row.id).await {
+                        warn!(room = %row.id.short(), "cannot process parked messages: {err}");
+                    }
+                }
+            }
+            Err(err) => warn!("cannot list rooms: {err}"),
+        }
+    }
+
+    /// Applies one event. Safe to repeat.
     pub(super) async fn apply(&self, event: &NodeEvent) -> Result<(), EventError> {
         match event {
-            NodeEvent::Message {
+            NodeEvent::Operation {
                 room,
-                id,
                 author,
+                seq,
                 sent_at_ms,
-                wire,
+                op,
                 ..
             } => {
-                self.on_message(*room, *id, *author, *sent_at_ms, wire)
-                    .await
+                let result = self
+                    .on_operation(*room, *author, *seq, *sent_at_ms, op)
+                    .await;
+                self.progress.send_replace(());
+                result
             }
-            NodeEvent::KeyBundle { room, member } => self.on_key_bundle(*room, *member).await,
             NodeEvent::Knock {
                 invite,
                 member,
                 room,
+                keys,
+                sent_at_ms,
                 ..
-            } => self.on_knock(*invite, *member, *room).await,
-            NodeEvent::Joined { room } => self.on_joined(*room).await,
-            NodeEvent::Members { room, members } => self.on_members(*room, members).await,
-            NodeEvent::Ejected { room } => self.on_ejected(*room).await,
+            } => {
+                self.on_knock(*invite, *member, *room, *keys, *sent_at_ms)
+                    .await
+            }
             NodeEvent::Synced { peer, .. } => {
-                let mut sync = self
-                    .sync
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
                 sync.peers.insert(*peer);
                 sync.last_ms = Some(now_ms());
                 Ok(())
@@ -106,151 +138,113 @@ impl Daemon {
         }
     }
 
-    /// Publishes our display name into `room` (members learn names this way).
-    pub(super) async fn announce(&self, room: RoomId) -> Result<(), EventError> {
-        let name = self.identity().name().to_owned();
-        self.node
-            .publish(room, Wire::Profile { name: name.clone() })
-            .await?;
-        self.store.set_member_name(room, self.me(), &name).await?;
-        self.store.set_announced_name(room, &name).await?;
-        Ok(())
-    }
-
-    async fn on_message(
-        &self,
-        room: RoomId,
-        id: MessageId,
-        author: MemberId,
-        sent_at_ms: u64,
-        wire: &Wire,
-    ) -> Result<(), EventError> {
-        match wire {
-            Wire::Profile { name } => {
-                if let Some(name) = clean_name(name) {
-                    self.store.set_member_name(room, author, &name).await?;
-                    self.publish_event(Event::MembersChanged {
-                        room: self.room_ref(room).await?,
-                    });
-                }
+    /// We became a member of `room` (the owner's `Add` of us, or our own `Create`).
+    pub(super) async fn on_admitted(&self, room: RoomId) -> Result<(), EventError> {
+        {
+            let _lifecycle = self.lifecycle.lock().await;
+            let Some(row) = self.store.room(room).await? else {
+                return Ok(());
+            };
+            if row.state == RoomState::Joining {
+                self.store.set_room_state(room, RoomState::Joined).await?;
+                self.publish_event(Event::RoomJoined {
+                    room: RoomRef {
+                        id: room,
+                        name: row.name.clone(),
+                    },
+                });
             }
-            Wire::Text { body } => {
-                let new = NewMessage {
-                    id,
-                    room,
-                    author,
-                    sent_at_ms,
-                    text: Some(body.clone()),
-                    file: None,
-                };
-                if let Some(message) = self.store.insert_message(&new).await? {
-                    self.publish_event(Event::Message { message });
-                }
-            }
-            // Our own file operations go through the same path: what `send` already stored is
-            // stored again idempotently, and what it did not (crash) is recovered from here.
-            Wire::FileStart {
-                name,
-                size,
-                blake3,
-                chunks,
-                caption,
-                data,
-            } => {
-                let start = super::files::Start {
-                    id,
-                    room,
-                    author,
-                    sent_at_ms,
-                    name,
-                    size: *size,
-                    chunks: *chunks,
-                    blake3: blake3.into_array(),
-                    caption: caption.as_deref(),
-                    data,
-                };
-                self.on_file_start(&start).await?;
-            }
-            Wire::FileChunk { file, index, data } => {
-                let file = MessageId::from_bytes(file.into_array());
-                self.on_file_chunk(room, author, file, *index, data).await?;
+            if let Some(invite) = row.join_invite {
+                self.node.stop_knocking(invite).await;
+                self.store.set_join_invite(room, None).await?;
             }
         }
+        let name = self.identity().name().to_owned();
+        self.store.set_member_name(room, self.me(), &name).await?;
+        self.announce.notify_one();
+        // In a room we own: admit knockers that were waiting for the room to exist.
+        self.admit_waiting(room, None).await?;
         Ok(())
     }
 
-    async fn on_joined(&self, room: RoomId) -> Result<(), EventError> {
+    /// We are no longer a member of `room`: removed by the owner, or we left.
+    pub(super) async fn on_gone(&self, room: RoomId, removed: bool) -> Result<(), EventError> {
         let _lifecycle = self.lifecycle.lock().await;
         let Some(row) = self.store.room(room).await? else {
             return Ok(());
         };
         if !row.state.is_active() {
-            // Left or ejected meanwhile; a late event of an earlier subscription.
             return Ok(());
         }
-        // Announce first, so that by the time `room join` returns, our name is on its way.
-        if row.announced_name.as_deref() != Some(self.identity().name())
-            && let Err(err) = self.announce(room).await
-        {
-            match err {
-                EventError::Node(err) => warn!(room = %room.short(), "cannot announce name: {err}"),
-                other => return Err(other),
-            }
-        }
-        if row.state == RoomState::Joining {
-            self.store.set_room_state(room, RoomState::Joined).await?;
-            self.publish_event(Event::RoomJoined {
-                room: RoomRef {
-                    id: room,
-                    name: row.name.clone(),
-                },
-            });
-        }
+        let state = if removed {
+            RoomState::Ejected
+        } else {
+            RoomState::Left
+        };
+        self.store.set_room_state(room, state).await?;
+        self.store.drop_outgoing(room).await?;
         if let Some(invite) = row.join_invite {
             self.node.stop_knocking(invite).await;
             self.store.set_join_invite(room, None).await?;
         }
-        // The room's handle is ready now: admit knockers that were waiting for it.
-        self.admit_waiting(room, None).await?;
+        self.node.close_room(room).await;
+        if removed && row.state == RoomState::Joined {
+            info!(room = %room.short(), "we were removed from the room");
+            self.publish_event(Event::RoomEjected {
+                room: self.room_ref(room).await?,
+            });
+        }
         Ok(())
     }
 
-    async fn on_members(
-        &self,
-        room: RoomId,
-        members: &[(MemberId, Access)],
-    ) -> Result<(), EventError> {
-        self.store.apply_members(room, members).await?;
-        self.publish_event(Event::MembersChanged {
-            room: self.room_ref(room).await?,
-        });
+    /// Announces our display name in every room where the current members have not seen it
+    /// yet, waking up whenever that may have changed.
+    pub(super) async fn announcer(self: std::sync::Arc<Self>) {
+        loop {
+            self.announce.notified().await;
+            tokio::time::sleep(ANNOUNCE_DEBOUNCE).await;
+            if let Err(err) = self.announce_rooms().await {
+                warn!("cannot announce our name: {err}");
+            }
+        }
+    }
+
+    /// See [`Self::announcer`]. A room where publishing fails is tried again on the next
+    /// wake-up.
+    pub(super) async fn announce_rooms(&self) -> Result<(), EventError> {
+        let name = self.identity().name().to_owned();
+        for row in self.store.room_rows().await? {
+            if row.state != RoomState::Joined || row.announced_name.as_deref() == Some(&name) {
+                continue;
+            }
+            let others = self
+                .store
+                .members(row.id, &[MemberState::Member])
+                .await?
+                .iter()
+                .any(|m| !m.me);
+            if others {
+                let body = crate::wire::encode(&Wire::Profile { name: name.clone() })?;
+                let bodies = vec![(crate::crypto::random_id()?, body)];
+                if let Err(err) = self.send_bodies(row.id, bodies, None).await {
+                    warn!(room = %row.id.short(), "cannot announce our name: {err}");
+                    continue;
+                }
+            }
+            self.store.set_member_name(row.id, self.me(), &name).await?;
+            self.store.set_announced_name(row.id, Some(&name)).await?;
+        }
         Ok(())
     }
 
-    async fn on_ejected(&self, room: RoomId) -> Result<(), EventError> {
-        let _lifecycle = self.lifecycle.lock().await;
-        let joined = self
+    /// Whether we own `room` and are still in it (owners alone change membership).
+    pub(super) async fn is_owner(&self, room: RoomId) -> Result<bool, StoreError> {
+        let owner = self
             .store
             .room(room)
             .await?
-            .is_some_and(|row| row.state == RoomState::Joined);
-        if !joined {
-            return Ok(());
-        }
-        self.node.close_room(room).await;
-        self.store.set_room_state(room, RoomState::Ejected).await?;
-        info!(room = %room.short(), "we were removed from the room");
-        self.publish_event(Event::RoomEjected {
-            room: self.room_ref(room).await?,
-        });
-        Ok(())
-    }
-
-    pub(super) async fn can_manage(&self, room: RoomId) -> Result<bool, StoreError> {
-        let members = self.store.members(room, &[MemberState::Member]).await?;
-        Ok(members
-            .iter()
-            .any(|m| m.me && m.access == Some(Access::Manage)))
+            .is_some_and(|row| row.owner == self.me());
+        Ok(owner && self.store.member_state(room, self.me()).await? == Some(MemberState::Member))
     }
 
     pub(super) async fn room_ref(&self, room: RoomId) -> Result<RoomRef, StoreError> {

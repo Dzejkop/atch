@@ -227,6 +227,22 @@ impl Peer {
             .unwrap_or_default()
     }
 
+    /// Waits until `room` is in `state` (`joined`, `ejected`, …).
+    pub async fn wait_room_state(&self, room: &str, state: &str) {
+        let deadline = Instant::now() + NET_TIMEOUT;
+        loop {
+            let current = self.room_state(room).await;
+            if current == state {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "room {room} stayed {current}, never {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_atch"));
         command

@@ -4,7 +4,9 @@
 //! An invite admits the *authors of knocks* on its topic (see [`crate::invite`]), at most
 //! `uses` of them, until it expires. Knocks are recorded per (invite, member), so a knock that
 //! p2panda delivers again (replay, restart, a re-sent knock) never counts twice; a use counts
-//! only once the member was actually added ([`Store::record_admission`]).
+//! only once the member was actually added ([`Store::record_admission`]). A member that left
+//! and knocks again (later, by its own clock, than it left) on the invite that admitted it is
+//! re-admitted without spending another use.
 
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
@@ -20,6 +22,17 @@ pub struct InviteRow {
     pub expires_at_ms: u64,
     pub uses: u32,
     pub admitted: u32,
+}
+
+/// A knock that may lead to an admission; see [`Store::waiting_knocks`].
+#[derive(Debug)]
+pub struct WaitingKnock {
+    /// The invite knocked on.
+    pub invite: InviteRow,
+    pub member: MemberId,
+    /// The member was admitted on this invite before and left since: coming back does not
+    /// spend another use.
+    pub readmission: bool,
 }
 
 impl InviteRow {
@@ -72,48 +85,51 @@ impl Store {
             .transpose()
     }
 
-    /// Invites that can still admit someone, i.e. the ones to listen for knocks on.
-    pub async fn live_invites(&self, now_ms: u64) -> Result<Vec<InviteRow>, StoreError> {
+    /// Invites that have not expired, i.e. the ones to listen for knocks on (a used-up one
+    /// still turns knocks into join requests).
+    pub async fn unexpired_invites(&self, now_ms: u64) -> Result<Vec<InviteRow>, StoreError> {
         let rows = sqlx::query(select_invites!("WHERE i.expires_at > ?"))
             .bind(now_ms as i64)
             .fetch_all(&self.pool)
             .await?;
-        let invites = rows
-            .into_iter()
-            .map(invite_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(invites.into_iter().filter(|i| i.is_live(now_ms)).collect())
+        rows.into_iter().map(invite_row).collect()
     }
 
-    /// Records that `member` knocked on `invite` (idempotent).
+    /// Records that `member` knocked on `invite` at `knocked_at_ms` by its clock (idempotent;
+    /// the latest knock's time is kept).
     pub async fn record_knock(
         &self,
         invite: InviteId,
         member: MemberId,
-        now_ms: u64,
+        knocked_at_ms: u64,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO knocks (invite_id, member_id, knocked_at) VALUES (?, ?, ?)
-             ON CONFLICT (invite_id, member_id) DO NOTHING",
+             ON CONFLICT (invite_id, member_id)
+             DO UPDATE SET knocked_at = MAX(knocked_at, excluded.knocked_at)",
         )
         .bind(invite.to_hex())
         .bind(member.to_hex())
-        .bind(now_ms as i64)
+        .bind(knocked_at_ms as i64)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Knocks on `room`'s invites that have not led to an admission yet (optionally only
-    /// `member`'s), oldest first, with the invite they were made on.
+    /// Knocks on `room`'s invites that have not led to an admission yet, or whose author left
+    /// since and knocked again afterwards (optionally only `member`'s), oldest first.
     pub async fn waiting_knocks(
         &self,
         room: RoomId,
         member: Option<MemberId>,
-    ) -> Result<Vec<(InviteRow, MemberId)>, StoreError> {
+    ) -> Result<Vec<WaitingKnock>, StoreError> {
         let rows = sqlx::query(
-            "SELECT k.invite_id, k.member_id FROM knocks k JOIN invites i ON i.id = k.invite_id
-             WHERE i.room_id = ?1 AND k.admitted_at IS NULL
+            "SELECT k.invite_id, k.member_id, k.admitted_at IS NOT NULL AS readmission
+             FROM knocks k
+             JOIN invites i ON i.id = k.invite_id
+             LEFT JOIN members m ON m.room_id = i.room_id AND m.member_id = k.member_id
+             WHERE i.room_id = ?1
+               AND (k.admitted_at IS NULL OR (m.state = 'left' AND k.knocked_at > m.left_at))
                AND (?2 IS NULL OR k.member_id = ?2)
              ORDER BY k.knocked_at",
         )
@@ -125,8 +141,13 @@ impl Store {
         for row in rows {
             let invite: InviteId = parse("knocks.invite_id", row.try_get("invite_id")?)?;
             let member: MemberId = parse("knocks.member_id", row.try_get("member_id")?)?;
+            let readmission: bool = row.try_get("readmission")?;
             if let Some(invite) = self.invite(invite).await? {
-                knocks.push((invite, member));
+                knocks.push(WaitingKnock {
+                    invite,
+                    member,
+                    readmission,
+                });
             }
         }
         Ok(knocks)
@@ -168,6 +189,8 @@ fn invite_row(row: SqliteRow) -> Result<InviteRow, StoreError> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::membership::Change;
+    use crate::wire::MemberKeys;
 
     #[tokio::test]
     async fn invites_expire_and_run_out() {
@@ -177,14 +200,15 @@ mod tests {
         let (bob, carol) = (MemberId::from_bytes([2; 32]), MemberId::from_bytes([3; 32]));
         store.insert_invite(invite, room, 1_000, 1).await.unwrap();
 
-        assert_eq!(store.live_invites(100).await.unwrap().len(), 1);
+        assert_eq!(store.unexpired_invites(100).await.unwrap().len(), 1);
         assert!(
-            store.live_invites(1_000).await.unwrap().is_empty(),
+            store.unexpired_invites(1_000).await.unwrap().is_empty(),
             "expired"
         );
 
         assert!(store.record_admission(invite, bob, 200).await.unwrap());
-        assert!(store.live_invites(300).await.unwrap().is_empty(), "used up");
+        let row = store.unexpired_invites(300).await.unwrap().remove(0);
+        assert!(!row.is_live(300), "used up");
         let row = store.invite(invite).await.unwrap().unwrap();
         assert_eq!((row.uses, row.admitted), (1, 1));
         assert!(!row.is_live(300));
@@ -206,7 +230,8 @@ mod tests {
         store.record_knock(invite, bob, 200).await.unwrap();
         let waiting = store.waiting_knocks(room, Some(bob)).await.unwrap();
         assert_eq!(waiting.len(), 1, "one knock per (invite, member)");
-        assert_eq!(waiting[0].0.id, invite);
+        assert_eq!(waiting[0].invite.id, invite);
+        assert!(!waiting[0].readmission);
 
         assert!(store.record_admission(invite, bob, 300).await.unwrap());
         assert!(!store.record_admission(invite, bob, 400).await.unwrap());
@@ -236,5 +261,42 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.waiting_knocks(r2, Some(bob)).await.unwrap().len(), 1);
+    }
+
+    /// A member that left waits again once it knocks after leaving, as a re-admission.
+    #[tokio::test]
+    async fn members_that_left_can_come_back_on_their_invite() {
+        let (_dir, store) = store().await;
+        let room = room(&store, 1, "r").await;
+        let invite = InviteId::from_bytes([1; 32]);
+        let bob = MemberId::from_bytes([2; 32]);
+        let keys = MemberKeys {
+            identity: [1; 32].into(),
+            fallback: [2; 32].into(),
+        };
+        store.insert_invite(invite, room, 10_000, 1).await.unwrap();
+        store.record_knock(invite, bob, 100).await.unwrap();
+        store.note_knocker(room, bob, keys).await.unwrap();
+        let added = Change::Added { member: bob, keys };
+        with_tx(&store, async |tx| {
+            tx.apply_change(room, store.me(), &added, 200).await
+        })
+        .await;
+        assert!(store.record_admission(invite, bob, 200).await.unwrap());
+        assert!(store.waiting_knocks(room, None).await.unwrap().is_empty());
+
+        let left = Change::Left { member: bob };
+        with_tx(&store, async |tx| {
+            tx.apply_change(room, store.me(), &left, 300).await
+        })
+        .await;
+        // A knock older than the leave (replayed) does not count.
+        store.record_knock(invite, bob, 250).await.unwrap();
+        assert!(store.waiting_knocks(room, None).await.unwrap().is_empty());
+        store.record_knock(invite, bob, 400).await.unwrap();
+        let waiting = store.waiting_knocks(room, Some(bob)).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting[0].readmission);
+        assert!(!waiting[0].invite.is_live(500), "the only use is spent");
     }
 }

@@ -17,7 +17,7 @@ async fn invite_join_send_recv() {
 
     let created = alice.ok(&["room", "create", "ops"]).await;
     assert_eq!(created["room"]["name"], "ops");
-    assert_eq!(created["room"]["access"], "manage");
+    assert_eq!(created["room"]["access"], "owner");
     let code = created["invite"]["code"].as_str().unwrap();
     assert!(code.starts_with("atch1"));
 
@@ -26,7 +26,7 @@ async fn invite_join_send_recv() {
     timed("join until admitted", started);
     assert_eq!(room["name"], "ops");
     assert_eq!(room["state"], "joined");
-    assert_eq!(room["access"], "write");
+    assert_eq!(room["access"], "member");
 
     // Nothing unread yet: --no-wait returns an empty list, a bounded wait times out (exit 3).
     assert_eq!(bob.ok(&["recv", "--no-wait"]).await, serde_json::json!([]));
@@ -97,7 +97,8 @@ async fn uninitialised_home_is_reported() {
     assert_eq!(output.status.code(), Some(7));
 }
 
-/// Spike Q1: space membership and encryption state survive restarts of both daemons.
+/// Membership and Olm sessions survive restarts of both daemons in mid-conversation (both
+/// ratchets have advanced).
 #[tokio::test(flavor = "multi_thread")]
 async fn state_survives_restart() {
     let net = network();
@@ -107,6 +108,8 @@ async fn state_survives_restart() {
     bob.join(&code).await;
     alice.send("ops", "before restart").await;
     assert_eq!(bob.recv_texts().await, ["before restart"]);
+    bob.send("ops", "bob before restart").await;
+    assert_eq!(alice.recv_texts().await, ["bob before restart"]);
 
     alice.stop().await;
     bob.stop().await;
@@ -123,10 +126,10 @@ async fn state_survives_restart() {
 
     // Nothing was replayed as unread.
     assert_eq!(bob.ok(&["recv", "--no-wait"]).await, serde_json::json!([]));
-    assert_eq!(texts(&bob.ok(&["msg", "list", "ops"]).await).len(), 3);
+    assert_eq!(texts(&bob.ok(&["msg", "list", "ops"]).await).len(), 4);
 }
 
-/// Spike Q2: a member that was offline receives what was sent meanwhile.
+/// A member that was offline receives what was sent meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn offline_member_catches_up() {
     let net = network();
@@ -146,7 +149,7 @@ async fn offline_member_catches_up() {
     assert_eq!(got, ["one", "two", "three"]);
 }
 
-/// Spike Q3: C catches up on A's message from B while A is offline.
+/// C catches up on A's message from B while A is offline.
 #[tokio::test(flavor = "multi_thread")]
 async fn catch_up_via_another_member() {
     let net = network();
@@ -173,7 +176,7 @@ async fn catch_up_via_another_member() {
     assert!(got.contains(&"relayed by bob".to_owned()));
 }
 
-/// Spike Q4: a removed member learns it was ejected and cannot read later messages.
+/// A removed member learns it was ejected and cannot read later messages.
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_member_cannot_read() {
     let net = network();
@@ -195,7 +198,10 @@ async fn removed_member_cannot_read() {
 
     let mut carol_events = carol.client().subscribe().await.unwrap();
     let started = Instant::now();
-    alice.ok(&["room", "remove", "ops", "carol"]).await;
+    // By id: carol's name announcement may still be on its way to alice.
+    alice
+        .ok(&["room", "remove", "ops", &carol.id().await])
+        .await;
     wait_event(&mut carol_events, |e| {
         matches!(e, Event::RoomEjected { .. })
     })
@@ -218,31 +224,113 @@ async fn removed_member_cannot_read() {
     assert_eq!(members.as_array().unwrap().len(), 2);
 }
 
-/// Spike Q4 variant: removal while the member is offline.
+/// Removal while the member is offline: on catch-up it learns it was removed (the owner's
+/// `Remove` precedes the later message in the owner's log) and cannot read what followed.
 #[tokio::test(flavor = "multi_thread")]
-async fn member_removed_while_offline_cannot_read() {
+async fn member_removed_while_offline_learns_it_and_cannot_read() {
     let net = network();
     let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
     let carol = Peer::new(&net, "carol").await;
     let code = alice.create_room("ops").await;
-    carol.join(&code).await;
+    bob.join(&code).await;
+    carol.join(&alice.invite("ops", &[]).await).await;
     // By id: carol's name announcement may not have reached alice before she went offline.
     let carol_id = carol.id().await;
 
     carol.stop().await;
     alice.ok(&["room", "remove", "ops", &carol_id]).await;
     alice.send("ops", "secret after removal").await;
+    assert!(
+        bob.recv_until(&["secret after removal"])
+            .await
+            .contains(&"secret after removal".to_owned())
+    );
+    // Alice is gone too: carol catches up from bob alone.
+    alice.stop().await;
+    let started = Instant::now();
     carol.start().await;
-
-    // Carol cannot sync the room any more (alice blocks her), so nothing new arrives. We do
-    // not assert on whether she learns about the ejection: see README (p2panda sharp edges).
-    carol.fails(&["recv", "--timeout", "5s"], 3).await;
+    carol.wait_room_state("ops", "ejected").await;
+    timed("offline-removed member learns of its removal", started);
     let history = texts(&carol.ok(&["msg", "list", "ops"]).await);
     assert!(!history.contains(&"secret after removal".to_owned()));
-    eprintln!(
-        "OBSERVED offline-removed member room state: {}",
-        carol.room_state("ops").await
+    carol.fails(&["send", "ops", "let me in"], 5).await;
+}
+
+/// A new member reads only what was sent after it was added.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_member_reads_only_messages_after_joining() {
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
+    let carol = Peer::new(&net, "carol").await;
+    let code = alice.create_room("ops").await;
+    bob.join(&code).await;
+    alice.send("ops", "before carol").await;
+    bob.send("ops", "bob before carol").await;
+    assert!(
+        alice
+            .recv_until(&["bob before carol"])
+            .await
+            .contains(&"bob before carol".to_owned())
     );
+
+    carol.join(&alice.invite("ops", &[]).await).await;
+    alice.send("ops", "after carol").await;
+    bob.send("ops", "bob after carol").await;
+    let got = carol.recv_until(&["after carol", "bob after carol"]).await;
+    assert!(!got.contains(&"before carol".to_owned()), "{got:?}");
+    let history = texts(&carol.ok(&["msg", "list", "ops"]).await);
+    assert!(!history.contains(&"before carol".to_owned()), "{history:?}");
+    assert!(
+        !history.contains(&"bob before carol".to_owned()),
+        "{history:?}"
+    );
+}
+
+/// `room leave` publishes a `Leave`: the others drop the member, which can come back with a
+/// code (without spending another use).
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_removes_us_from_the_room() {
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
+    let code = alice.create_room("ops").await; // single use
+    bob.join(&code).await;
+    let bob_id = bob.id().await;
+    alice.wait_listed("members", "ops", &bob_id).await;
+
+    let left = bob.ok(&["room", "leave", "ops"]).await;
+    assert_eq!(left["state"], "left");
+    let deadline = Instant::now() + NET_TIMEOUT;
+    while alice.member_ids("members", "ops").await.contains(&bob_id) {
+        assert!(Instant::now() < deadline, "alice never saw bob leave");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    alice.send("ops", "bob is gone").await;
+
+    assert_eq!(bob.join(&code).await["state"], "joined");
+    alice.send("ops", "bob is back").await;
+    let got = bob.recv_until(&["bob is back"]).await;
+    assert!(!got.contains(&"bob is gone".to_owned()), "{got:?}");
+}
+
+/// Sanity check on latency: a burst of messages each way, measured end to end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement; run with --ignored --nocapture"]
+async fn measure_message_latency() {
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
+    let code = alice.create_room("ops").await;
+    bob.join(&code).await;
+    for round in 0..10 {
+        let text = format!("ping {round}");
+        let started = Instant::now();
+        alice.send("ops", &text).await;
+        bob.recv_until(&[text.as_str()]).await;
+        timed("send -> recv", started);
+    }
 }
 
 /// Join requests beyond an invite's uses wait in `room pending` until admitted manually.
@@ -283,7 +371,7 @@ async fn pending_join_requests_need_manual_admit() {
     );
 }
 
-/// A removed member can come back: joining with a new code knocks, the manager sees a join
+/// A removed member can come back: joining with a new code knocks, the owner sees a join
 /// request (removed members are never re-admitted automatically) and admits it by hand.
 #[tokio::test(flavor = "multi_thread")]
 async fn ejected_member_rejoins_after_manual_admit() {

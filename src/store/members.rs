@@ -1,34 +1,60 @@
-//! Members table: who is in (or asked to join, or was removed from) each room.
+//! Members table: who is in (or asked to join, or was removed from, or left) each room, with
+//! their encryption keys.
 
+use serde_bytes::ByteArray;
 use sqlx::Row;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
 use super::rooms::access_level;
-use super::{Store, StoreError, now_ms, parse};
+use super::{Store, StoreError, Tx, now_ms, parse};
 use crate::ids::{MemberId, RoomId};
+use crate::membership::{Change, Roster};
 use crate::model::{Access, Member, MemberState};
+use crate::wire::MemberKeys;
 
 impl Store {
-    /// Records that `member` published a key bundle in `room` (a join request).
-    ///
-    /// Returns the member's previous state; `None` means this is a new request, which is
-    /// stored as [`MemberState::Pending`].
-    pub async fn note_join_request(
+    /// Records that `member` knocked with `keys`: a new join request is stored as
+    /// [`MemberState::Pending`]; a former member's keys are updated (they are only used once
+    /// the owner adds it again). Returns the member's previous state.
+    pub async fn note_knocker(
         &self,
         room: RoomId,
         member: MemberId,
+        keys: MemberKeys,
     ) -> Result<Option<MemberState>, StoreError> {
-        let existing = self.member_state(room, member).await?;
-        if existing.is_none() {
-            sqlx::query(
-                "INSERT INTO members (room_id, member_id, state, updated_at) VALUES (?, ?, ?, ?)",
-            )
-            .bind(room.to_hex())
-            .bind(member.to_hex())
-            .bind(MemberState::Pending.as_str())
-            .bind(now_ms() as i64)
-            .execute(&self.pool)
-            .await?;
+        let mut tx = self.begin().await?;
+        let existing = member_state(&mut tx.tx, room, member).await?;
+        match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO members
+                        (room_id, member_id, state, identity_key, fallback_key, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(room.to_hex())
+                .bind(member.to_hex())
+                .bind(MemberState::Pending.as_str())
+                .bind(keys.identity.as_slice())
+                .bind(keys.fallback.as_slice())
+                .bind(now_ms() as i64)
+                .execute(&mut *tx.tx)
+                .await?;
+            }
+            Some(MemberState::Member) => {}
+            Some(_) => {
+                sqlx::query(
+                    "UPDATE members SET identity_key = ?, fallback_key = ?
+                     WHERE room_id = ? AND member_id = ?",
+                )
+                .bind(keys.identity.as_slice())
+                .bind(keys.fallback.as_slice())
+                .bind(room.to_hex())
+                .bind(member.to_hex())
+                .execute(&mut *tx.tx)
+                .await?;
+            }
         }
+        tx.commit().await?;
         Ok(existing)
     }
 
@@ -37,49 +63,24 @@ impl Store {
         room: RoomId,
         member: MemberId,
     ) -> Result<Option<MemberState>, StoreError> {
-        let state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM members WHERE room_id = ? AND member_id = ?")
-                .bind(room.to_hex())
-                .bind(member.to_hex())
-                .fetch_optional(&self.pool)
-                .await?;
-        state.map(member_state).transpose()
+        let mut conn = self.pool.acquire().await?;
+        member_state(&mut conn, room, member).await
     }
 
-    /// Replaces the room's member set with p2panda's current view: listed members become
-    /// members, previous members that are no longer listed become removed.
-    pub async fn apply_members(
+    /// The keys we know for `member` (from an `Add`, or from its knock).
+    pub async fn member_keys(
         &self,
         room: RoomId,
-        members: &[(MemberId, Access)],
-    ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let now = now_ms() as i64;
-        sqlx::query("UPDATE members SET state = ?, updated_at = ? WHERE room_id = ? AND state = ?")
-            .bind(MemberState::Removed.as_str())
-            .bind(now)
-            .bind(room.to_hex())
-            .bind(MemberState::Member.as_str())
-            .execute(&mut *tx)
-            .await?;
-        for (member, access) in members {
-            sqlx::query(
-                "INSERT INTO members (room_id, member_id, state, access, updated_at)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT (room_id, member_id)
-                 DO UPDATE SET state = excluded.state, access = excluded.access,
-                               updated_at = excluded.updated_at",
-            )
-            .bind(room.to_hex())
-            .bind(member.to_hex())
-            .bind(MemberState::Member.as_str())
-            .bind(access.as_str())
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        member: MemberId,
+    ) -> Result<Option<MemberKeys>, StoreError> {
+        let row = sqlx::query(
+            "SELECT identity_key, fallback_key FROM members WHERE room_id = ? AND member_id = ?",
+        )
+        .bind(room.to_hex())
+        .bind(member.to_hex())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| keys(&row)).transpose()?.flatten())
     }
 
     /// Stores a member's self-announced display name.
@@ -89,18 +90,8 @@ impl Store {
         member: MemberId,
         name: &str,
     ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO members (room_id, member_id, state, name, updated_at) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (room_id, member_id) DO UPDATE SET name = excluded.name",
-        )
-        .bind(room.to_hex())
-        .bind(member.to_hex())
-        .bind(MemberState::Member.as_str())
-        .bind(name)
-        .bind(now_ms() as i64)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        set_member_name(&mut conn, room, member, name).await
     }
 
     /// Members of a room in the given states, ordered by name then id.
@@ -118,7 +109,7 @@ impl Store {
         .await?;
         let mut members = Vec::new();
         for row in rows {
-            let state = member_state(row.try_get("state")?)?;
+            let state = state(row.try_get("state")?)?;
             if !states.contains(&state) {
                 continue;
             }
@@ -136,7 +127,169 @@ impl Store {
     }
 }
 
-fn member_state(value: String) -> Result<MemberState, StoreError> {
+impl Tx {
+    pub async fn member_state(
+        &mut self,
+        room: RoomId,
+        member: MemberId,
+    ) -> Result<Option<MemberState>, StoreError> {
+        member_state(&mut self.tx, room, member).await
+    }
+
+    pub async fn roster(&mut self, room: RoomId) -> Result<Option<Roster>, StoreError> {
+        roster(&mut self.tx, room).await
+    }
+
+    /// Stores a membership change; `at_ms` is the author's clock (kept for a leave).
+    pub async fn apply_change(
+        &mut self,
+        room: RoomId,
+        owner: MemberId,
+        change: &Change,
+        at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let now = now_ms() as i64;
+        match change {
+            Change::Added { member, keys } => {
+                let access = if *member == owner {
+                    Access::Owner
+                } else {
+                    Access::Member
+                };
+                sqlx::query(
+                    "INSERT INTO members
+                        (room_id, member_id, state, access, identity_key, fallback_key, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT (room_id, member_id) DO UPDATE SET
+                        state = excluded.state, access = excluded.access,
+                        identity_key = excluded.identity_key,
+                        fallback_key = excluded.fallback_key, left_at = NULL,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(room.to_hex())
+                .bind(member.to_hex())
+                .bind(MemberState::Member.as_str())
+                .bind(access.as_str())
+                .bind(keys.identity.as_slice())
+                .bind(keys.fallback.as_slice())
+                .bind(now)
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            Change::Removed { member } | Change::Left { member } => {
+                let (state, left_at) = match change {
+                    Change::Left { .. } => (MemberState::Left, Some(at_ms as i64)),
+                    _ => (MemberState::Removed, None),
+                };
+                sqlx::query(
+                    "UPDATE members SET state = ?, access = NULL, left_at = ?, updated_at = ?
+                     WHERE room_id = ? AND member_id = ?",
+                )
+                .bind(state.as_str())
+                .bind(left_at)
+                .bind(now)
+                .bind(room.to_hex())
+                .bind(member.to_hex())
+                .execute(&mut *self.tx)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn set_member_name(
+        &mut self,
+        room: RoomId,
+        member: MemberId,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        set_member_name(&mut self.tx, room, member, name).await
+    }
+}
+
+async fn member_state(
+    conn: &mut SqliteConnection,
+    room: RoomId,
+    member: MemberId,
+) -> Result<Option<MemberState>, StoreError> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT state FROM members WHERE room_id = ? AND member_id = ?")
+            .bind(room.to_hex())
+            .bind(member.to_hex())
+            .fetch_optional(&mut *conn)
+            .await?;
+    value.map(state).transpose()
+}
+
+async fn set_member_name(
+    conn: &mut SqliteConnection,
+    room: RoomId,
+    member: MemberId,
+    name: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE members SET name = ? WHERE room_id = ? AND member_id = ?")
+        .bind(name)
+        .bind(room.to_hex())
+        .bind(member.to_hex())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn roster(conn: &mut SqliteConnection, room: RoomId) -> Result<Option<Roster>, StoreError> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT owner FROM rooms WHERE id = ?")
+        .bind(room.to_hex())
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let mut roster = Roster::new(parse("rooms.owner", owner)?);
+    let rows = sqlx::query(
+        "SELECT member_id, state, identity_key, fallback_key FROM members
+         WHERE room_id = ? AND state IN ('member', 'removed', 'left')",
+    )
+    .bind(room.to_hex())
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in rows {
+        let member: MemberId = parse("members.member_id", row.try_get("member_id")?)?;
+        if member == roster.owner {
+            // The owner is only ever a member through its `Create`.
+            roster.created = true;
+        }
+        if state(row.try_get("state")?)? == MemberState::Member {
+            let keys = keys(&row)?.ok_or(StoreError::Corrupt {
+                column: "members.identity_key",
+                value: format!("member {member} without keys"),
+            })?;
+            roster.members.insert(member, keys);
+        }
+    }
+    Ok(Some(roster))
+}
+
+fn keys(row: &SqliteRow) -> Result<Option<MemberKeys>, StoreError> {
+    let identity: Option<Vec<u8>> = row.try_get("identity_key")?;
+    let fallback: Option<Vec<u8>> = row.try_get("fallback_key")?;
+    let (Some(identity), Some(fallback)) = (identity, fallback) else {
+        return Ok(None);
+    };
+    let array = |bytes: Vec<u8>| {
+        <[u8; 32]>::try_from(bytes)
+            .map(ByteArray::new)
+            .map_err(|bytes| StoreError::Corrupt {
+                column: "members.identity_key",
+                value: format!("{} bytes", bytes.len()),
+            })
+    };
+    Ok(Some(MemberKeys {
+        identity: array(identity)?,
+        fallback: array(fallback)?,
+    }))
+}
+
+fn state(value: String) -> Result<MemberState, StoreError> {
     MemberState::parse(&value).ok_or(StoreError::Corrupt {
         column: "members.state",
         value,
@@ -148,40 +301,91 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
 
+    fn keys(byte: u8) -> MemberKeys {
+        MemberKeys {
+            identity: ByteArray::new([byte; 32]),
+            fallback: ByteArray::new([byte; 32]),
+        }
+    }
+
     #[tokio::test]
-    async fn join_requests_then_membership_then_removal() {
+    async fn knocks_then_membership_then_removal_and_leave() {
         let (_dir, store) = store().await;
         let room = room(&store, 1, "r").await;
-        let alice = MemberId::from_bytes([1; 32]);
+        let owner = store.me();
         let bob = MemberId::from_bytes([2; 32]);
+        let carol = MemberId::from_bytes([3; 32]);
 
-        assert_eq!(store.note_join_request(room, bob).await.unwrap(), None);
+        assert_eq!(store.note_knocker(room, bob, keys(2)).await.unwrap(), None);
         assert_eq!(
-            store.note_join_request(room, bob).await.unwrap(),
+            store.note_knocker(room, bob, keys(2)).await.unwrap(),
             Some(MemberState::Pending)
         );
-
-        store
-            .apply_members(room, &[(alice, Access::Manage), (bob, Access::Write)])
+        assert_eq!(store.member_keys(room, bob).await.unwrap(), Some(keys(2)));
+        let roster = with_tx(&store, async |tx| tx.roster(room).await)
             .await
             .unwrap();
-        assert_eq!(
-            store.member_state(room, bob).await.unwrap(),
-            Some(MemberState::Member)
+        assert!(
+            !roster.created && roster.members.is_empty(),
+            "pending is no member"
         );
 
-        store.set_member_name(room, bob, "bob").await.unwrap();
-        store
-            .apply_members(room, &[(alice, Access::Manage)])
+        with_tx(&store, async |tx| {
+            let added = |member, byte| Change::Added {
+                member,
+                keys: keys(byte),
+            };
+            tx.apply_change(room, owner, &added(owner, 9), 0).await?;
+            tx.apply_change(room, owner, &added(bob, 2), 0).await?;
+            tx.apply_change(room, owner, &added(carol, 3), 0).await
+        })
+        .await;
+        let roster = with_tx(&store, async |tx| tx.roster(room).await)
             .await
             .unwrap();
+        assert!(roster.created);
+        assert_eq!(roster.members.len(), 3);
+        let members = store.members(room, &[MemberState::Member]).await.unwrap();
+        let access = |id| members.iter().find(|m| m.id == id).unwrap().access;
+        assert_eq!(access(owner), Some(Access::Owner));
+        assert_eq!(access(bob), Some(Access::Member));
+
+        store.set_member_name(room, bob, "bob").await.unwrap();
+        with_tx(&store, async |tx| {
+            tx.apply_change(room, owner, &Change::Removed { member: bob }, 0)
+                .await?;
+            tx.apply_change(room, owner, &Change::Left { member: carol }, 77)
+                .await
+        })
+        .await;
         let removed = store.members(room, &[MemberState::Removed]).await.unwrap();
         assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].id, bob);
         assert_eq!(removed[0].name.as_deref(), Some("bob"));
+        let left_at: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT left_at FROM members WHERE member_id IN (?, ?) ORDER BY member_id",
+        )
+        .bind(bob.to_hex())
+        .bind(carol.to_hex())
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
         assert_eq!(
-            store.note_join_request(room, bob).await.unwrap(),
+            left_at,
+            [None, Some(77)],
+            "the leaver's clock, only for a leave"
+        );
+        assert_eq!(
+            store.note_knocker(room, bob, keys(5)).await.unwrap(),
             Some(MemberState::Removed)
+        );
+        assert_eq!(store.member_keys(room, bob).await.unwrap(), Some(keys(5)));
+        assert_eq!(
+            with_tx(&store, async |tx| tx.roster(room).await)
+                .await
+                .unwrap()
+                .members
+                .len(),
+            1
         );
     }
 }

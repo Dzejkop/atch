@@ -86,7 +86,8 @@ macro_rules! id_type {
 }
 
 id_type!(
-    /// A room; equal to the id of the underlying encrypted space.
+    /// A room; derived from its owner and a random nonce ([`RoomId::derive`]), so a room id
+    /// commits to exactly one owner.
     RoomId
 );
 id_type!(
@@ -94,7 +95,8 @@ id_type!(
     MemberId
 );
 id_type!(
-    /// A message; equal to the hash of the (first) operation that carried it.
+    /// A message; derived from its room, its author and the random id the author put in the
+    /// envelope ([`MessageId::derive`]), so no member can claim another member's message id.
     MessageId
 );
 id_type!(
@@ -102,6 +104,33 @@ id_type!(
     /// invite's secret (see [`crate::invite::InviteSecret`]).
     InviteId
 );
+
+/// Domain separation for [`RoomId::derive`] (BLAKE3 `derive_key`).
+const ROOM_ID_CONTEXT: &str = "atch 2026-12 room id v1";
+
+/// Domain separation for [`MessageId::derive`] (BLAKE3 `derive_key`).
+const MESSAGE_ID_CONTEXT: &str = "atch 2026-12 message id v1";
+
+impl RoomId {
+    /// The id of the room `owner` created with `nonce`.
+    pub fn derive(owner: MemberId, nonce: &[u8; 32]) -> Self {
+        let mut input = [0; 64];
+        input[..32].copy_from_slice(owner.as_bytes());
+        input[32..].copy_from_slice(nonce);
+        Self(blake3::derive_key(ROOM_ID_CONTEXT, &input))
+    }
+}
+
+impl MessageId {
+    /// The id of the message `author` sent in `room` with envelope id `envelope`.
+    pub fn derive(room: RoomId, author: MemberId, envelope: &[u8; 32]) -> Self {
+        let mut input = [0; 96];
+        input[..32].copy_from_slice(room.as_bytes());
+        input[32..64].copy_from_slice(author.as_bytes());
+        input[64..].copy_from_slice(envelope);
+        Self(blake3::derive_key(MESSAGE_ID_CONTEXT, &input))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -129,5 +158,20 @@ mod tests {
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(json, format!("\"{}\"", "01".repeat(32)));
         assert_eq!(serde_json::from_str::<MessageId>(&json).unwrap(), id);
+    }
+
+    #[test]
+    fn derived_ids_bind_their_inputs() {
+        let (a, b) = (MemberId::from_bytes([1; 32]), MemberId::from_bytes([2; 32]));
+        assert_ne!(RoomId::derive(a, &[0; 32]), RoomId::derive(b, &[0; 32]));
+        let room = RoomId::derive(a, &[0; 32]);
+        assert_eq!(
+            MessageId::derive(room, a, &[5; 32]),
+            MessageId::derive(room, a, &[5; 32])
+        );
+        assert_ne!(
+            MessageId::derive(room, a, &[5; 32]),
+            MessageId::derive(room, b, &[5; 32])
+        );
     }
 }

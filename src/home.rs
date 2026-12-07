@@ -4,9 +4,10 @@
 //! side on one machine, each with its own `--home` / `ATCH_HOME`:
 //!
 //! ```text
-//! identity.json   secret keys + display name (0600)
-//! atch.db         atch's messages, rooms, members, invites (plaintext SQLite)
-//! p2panda.db      p2panda's operations, group/encryption state and key secrets
+//! identity.json   secret keys (node key, Olm account) + display name (0600)
+//! atch.db         messages, rooms, members, invites (plaintext SQLite); Olm sessions (encrypted
+//!                 under a key in identity.json)
+//! p2panda.db      p2panda's operations (encrypted message bodies, plaintext membership)
 //! files/          received and sent file contents, by message id
 //! daemon.sock     RPC socket (0600)
 //! daemon.lock     held by the running daemon

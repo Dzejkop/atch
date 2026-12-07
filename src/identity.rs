@@ -1,21 +1,21 @@
 //! The persisted identity of one data dir.
 //!
-//! p2panda credentials are two key pairs: an Ed25519 signing key (node id, operation
-//! signatures) and an X25519 identity key (key agreement for encrypted spaces). They must
-//! always be stored and rotated together: losing either one locks the identity out of every
-//! room it is in. Both live in `identity.json` (mode 0600) next to the display name.
+//! An identity is the node's signing key (its member id; it signs every operation) plus the Olm
+//! account that encrypts messages to and from it. Both are secret and belong together: losing
+//! either locks the identity out of its rooms. They live in `identity.json` (mode 0600) next to
+//! the display name; this file is the data dir's root secret.
 
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use p2panda::Credentials;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::crypto::{AccountSecret, CryptoError};
 use crate::ids::MemberId;
-use crate::node::convert;
+use crate::node::NodeKey;
 
 /// Problems reading or writing `identity.json`.
 #[derive(Debug, Error)]
@@ -29,22 +29,26 @@ pub enum IdentityError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 }
 
-/// Secret credentials plus the display name we announce in rooms.
+/// Secret keys plus the display name we announce in rooms.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Identity {
-    credentials: Credentials,
+    node: NodeKey,
+    olm: AccountSecret,
     name: String,
 }
 
 impl Identity {
-    /// Creates fresh credentials.
-    pub fn generate(name: String) -> Self {
-        Self {
-            credentials: Credentials::generate(),
+    /// Creates fresh keys.
+    pub fn generate(name: String) -> Result<Self, IdentityError> {
+        Ok(Self {
+            node: NodeKey::generate(),
+            olm: AccountSecret::generate()?,
             name,
-        }
+        })
     }
 
     /// Loads the identity, or `None` if `path` does not exist (not initialised yet).
@@ -89,7 +93,7 @@ impl Identity {
 
     /// Our member id (public signing key).
     pub fn id(&self) -> MemberId {
-        convert::member_from_key(self.credentials.verifying_key())
+        self.node.id()
     }
 
     pub fn name(&self) -> &str {
@@ -100,8 +104,12 @@ impl Identity {
         self.name = name;
     }
 
-    pub(super) fn credentials(&self) -> Credentials {
-        self.credentials.clone()
+    pub fn node_key(&self) -> &NodeKey {
+        &self.node
+    }
+
+    pub fn olm(&self) -> &AccountSecret {
+        &self.olm
     }
 }
 
@@ -110,14 +118,15 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::crypto::Account;
 
     #[test]
-    fn save_and_load_preserve_both_keys() {
+    fn save_and_load_preserve_all_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("identity.json");
         assert!(Identity::load(&path).unwrap().is_none());
 
-        let identity = Identity::generate("alice".into());
+        let identity = Identity::generate("alice".into()).unwrap();
         identity.save(&path).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -126,8 +135,8 @@ mod tests {
         assert_eq!(loaded.id(), identity.id());
         assert_eq!(loaded.name(), "alice");
         assert_eq!(
-            loaded.credentials.identity_key().unwrap(),
-            identity.credentials.identity_key().unwrap()
+            Account::load(loaded.olm()).unwrap().keys(),
+            Account::load(identity.olm()).unwrap().keys()
         );
     }
 }

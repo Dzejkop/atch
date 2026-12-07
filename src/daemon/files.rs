@@ -3,9 +3,9 @@
 //! Every part is checked on arrival against [`crate::files`] (the announcement is consistent
 //! and within limits; a chunk has the exact length its index implies and comes from the start's
 //! author) and staged under per-sender caps; anything else is dropped with a warning (and
-//! acknowledged, as it can never become valid). Our own file operations take the same path as
-//! everyone else's, and [`Daemon::deliver_file`] is idempotent, so `send` and the echo of its
-//! operations can both deliver the same file.
+//! acknowledged, as it can never become valid). Everything happens inside the transaction that
+//! processes the carrying operation (see `receive.rs`); a delivered file's message is returned
+//! for the caller to announce once that transaction committed.
 
 use std::io;
 use std::path::Path;
@@ -17,8 +17,8 @@ use super::Daemon;
 use super::events::EventError;
 use crate::files::{self, Announced, INCOMPLETE_TTL_MS};
 use crate::ids::{MemberId, MessageId, RoomId};
-use crate::model::{Event, FileInfo, Message};
-use crate::store::{IncomingFile, NewChunk, NewMessage, Staged, StoreError, now_ms};
+use crate::model::{FileInfo, Message};
+use crate::store::{IncomingFile, NewChunk, NewMessage, Staged, StoreError, Tx, now_ms};
 
 /// A received [`crate::wire::Wire::FileStart`].
 pub(super) struct Start<'a> {
@@ -34,19 +34,13 @@ pub(super) struct Start<'a> {
     pub data: &'a [u8],
 }
 
-/// A complete, verified file to store as a message.
-pub(super) struct Finished<'a> {
-    pub id: MessageId,
-    pub room: RoomId,
-    pub author: MemberId,
-    pub sent_at_ms: u64,
-    pub name: String,
-    pub caption: Option<String>,
-    pub data: &'a [u8],
-}
-
 impl Daemon {
-    pub(super) async fn on_file_start(&self, start: &Start<'_>) -> Result<(), EventError> {
+    /// Returns the file's message if this completed it.
+    pub(super) async fn on_file_start(
+        &self,
+        tx: &mut Tx,
+        start: &Start<'_>,
+    ) -> Result<Option<Message>, EventError> {
         let announced = Announced {
             size: start.size,
             chunks: start.chunks,
@@ -57,7 +51,7 @@ impl Daemon {
             .and_then(|()| announced.check_chunk(0, start.data.len()))
         {
             warn!(file = %start.id.short(), "dropping invalid file start: {err}");
-            return Ok(());
+            return Ok(None);
         }
         let file = IncomingFile {
             id: start.id,
@@ -68,23 +62,25 @@ impl Daemon {
             announced,
             caption: start.caption.map(str::to_owned),
         };
-        if self.store.begin_file(&file, start.data, now_ms()).await? == Staged::OverLimit {
+        if tx.begin_file(&file, start.data, now_ms()).await? == Staged::OverLimit {
             warn!(file = %start.id.short(), author = %start.author.short(),
                 "dropping file: sender has too many unfinished files in this room");
-            return Ok(());
+            return Ok(None);
         }
-        self.complete_file(start.id).await
+        self.complete_file(tx, start.id).await
     }
 
+    /// Returns the file's message if this completed it.
     pub(super) async fn on_file_chunk(
         &self,
+        tx: &mut Tx,
         room: RoomId,
         author: MemberId,
         file: MessageId,
         index: u32,
         data: &[u8],
-    ) -> Result<(), EventError> {
-        let valid = match self.store.incoming_file(file).await? {
+    ) -> Result<Option<Message>, EventError> {
+        let valid = match tx.incoming_file(file).await? {
             Some(meta) if meta.room != room || meta.author != author => {
                 Err("not from the file's author".to_owned())
             }
@@ -98,7 +94,7 @@ impl Daemon {
         };
         if let Err(reason) = valid {
             warn!(file = %file.short(), author = %author.short(), "dropping chunk: {reason}");
-            return Ok(());
+            return Ok(None);
         }
         let chunk = NewChunk {
             file,
@@ -107,72 +103,53 @@ impl Daemon {
             index,
             data,
         };
-        if self.store.stage_chunk(&chunk, now_ms()).await? == Staged::OverLimit {
+        if tx.stage_chunk(&chunk, now_ms()).await? == Staged::OverLimit {
             warn!(file = %file.short(), author = %author.short(),
                 "dropping chunk: sender buffers too much in this room");
-            return Ok(());
+            return Ok(None);
         }
-        self.complete_file(file).await
+        self.complete_file(tx, file).await
     }
 
-    /// Delivers a file once all chunks are present and verified; drops it if verification
-    /// fails.
-    async fn complete_file(&self, id: MessageId) -> Result<(), EventError> {
-        let Some(meta) = self.store.incoming_file(id).await? else {
-            return Ok(());
+    /// Delivers a file once all chunks are present and verified (returning its message); drops
+    /// it if verification fails.
+    async fn complete_file(
+        &self,
+        tx: &mut Tx,
+        id: MessageId,
+    ) -> Result<Option<Message>, EventError> {
+        let Some(meta) = tx.incoming_file(id).await? else {
+            return Ok(None);
         };
-        if self.store.chunk_count(id).await? < meta.announced.chunks {
-            return Ok(());
+        if tx.chunk_count(id).await? < meta.announced.chunks {
+            return Ok(None);
         }
-        let chunks = self.store.chunks(id).await?;
-        match files::assemble(&meta.announced, chunks) {
+        let chunks = tx.chunks(id).await?;
+        let delivered = match files::assemble(&meta.announced, chunks) {
             Ok(data) => {
-                let finished = Finished {
+                self.store_file(id, &data).await?;
+                let new = NewMessage {
                     id,
                     room: meta.room,
                     author: meta.author,
                     sent_at_ms: meta.sent_at_ms,
-                    name: meta.name,
-                    caption: meta.caption,
-                    data: &data,
+                    text: meta.caption,
+                    file: Some(file_info(meta.name, &data)),
                 };
-                self.deliver_file(&finished).await?;
+                tx.insert_message(&new).await?
             }
-            Err(err) => warn!(file = %id.short(), "dropping invalid file: {err}"),
-        }
-        self.store.delete_incoming(id).await?;
-        Ok(())
+            Err(err) => {
+                warn!(file = %id.short(), "dropping invalid file: {err}");
+                None
+            }
+        };
+        tx.delete_incoming(id).await?;
+        Ok(delivered)
     }
 
-    /// Stores a finished file and its message (idempotent); returns the stored message.
-    pub(super) async fn deliver_file(&self, file: &Finished<'_>) -> Result<Message, EventError> {
-        write_file(&self.home.files_dir().join(file.id.to_hex()), file.data).await?;
-        let new = NewMessage {
-            id: file.id,
-            room: file.room,
-            author: file.author,
-            sent_at_ms: file.sent_at_ms,
-            text: file.caption.clone(),
-            file: Some(FileInfo {
-                name: file.name.clone(),
-                size: file.data.len() as u64,
-                blake3: blake3::hash(file.data).to_hex().to_string(),
-            }),
-        };
-        if let Some(message) = self.store.insert_message(&new).await? {
-            self.publish_event(Event::Message {
-                message: message.clone(),
-            });
-            return Ok(message);
-        }
-        self.store
-            .message(file.id)
-            .await?
-            .ok_or_else(|| StoreError::Corrupt {
-                column: "messages.id",
-                value: format!("{} vanished after insert", file.id),
-            })
-            .map_err(EventError::from)
+    /// Writes a file's content where `file save` finds it.
+    pub(super) async fn store_file(&self, id: MessageId, data: &[u8]) -> io::Result<()> {
+        write_file(&self.home.files_dir().join(id.to_hex()), data).await
     }
 
     /// Drops partial files nobody has added to for [`INCOMPLETE_TTL_MS`].
@@ -188,9 +165,18 @@ impl Daemon {
     }
 }
 
+/// What a message says about the file `data` named `name`.
+pub(super) fn file_info(name: String, data: &[u8]) -> FileInfo {
+    FileInfo {
+        name,
+        size: data.len() as u64,
+        blake3: blake3::hash(data).to_hex().to_string(),
+    }
+}
+
 /// Writes via a temporary file so a crash never leaves a truncated file behind. Concurrent
-/// writers of the same file (a sender and the echo of its operations) each use their own
-/// temporary file; the content is identical, so whichever rename wins is fine.
+/// writers of the same file each use their own temporary file; the content is identical, so
+/// whichever rename wins is fine.
 async fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_extension(format!("part{}", NEXT.fetch_add(1, Ordering::Relaxed)));

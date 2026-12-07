@@ -140,7 +140,7 @@ pub enum ErrorKind {
     /// The target matches more than one thing.
     Ambiguous,
     NotFound,
-    /// Not allowed: not a manager, not (yet) a member, ejected, …
+    /// Not allowed: not the owner, not (yet) a member, ejected, …
     NotPermitted,
     /// A bounded wait expired.
     Timeout,
