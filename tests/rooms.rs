@@ -333,6 +333,37 @@ async fn measure_message_latency() {
     }
 }
 
+/// Send latency must not grow with room history (it did with p2panda spaces: linearly).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement; run with --ignored --nocapture"]
+async fn send_latency_does_not_grow_with_history() {
+    const MESSAGES: usize = 1500;
+    const WINDOW: usize = 150;
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
+    let code = alice.create_room("ops").await;
+    bob.join(&code).await;
+
+    let client = alice.client();
+    let body = "x".repeat(1024);
+    let mut took = Vec::with_capacity(MESSAGES);
+    for _ in 0..MESSAGES {
+        let started = Instant::now();
+        client.send("ops", Some(body.clone()), None).await.unwrap();
+        took.push(started.elapsed());
+    }
+    let median = |window: &[std::time::Duration]| {
+        let mut sorted = window.to_vec();
+        sorted.sort();
+        sorted[sorted.len() / 2]
+    };
+    let first = median(&took[..WINDOW]);
+    let last = median(&took[MESSAGES - WINDOW..]);
+    eprintln!("median send: first {WINDOW}: {first:?}, last {WINDOW} of {MESSAGES}: {last:?}");
+    assert!(last < first * 2, "send got slower: {first:?} -> {last:?}");
+}
+
 /// Join requests beyond an invite's uses wait in `room pending` until admitted manually.
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_join_requests_need_manual_admit() {
