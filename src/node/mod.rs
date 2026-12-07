@@ -1,11 +1,14 @@
 //! The p2panda boundary.
 //!
 //! Every p2panda type stays inside this module tree. The rest of atch talks to a [`Node`] in
-//! terms of rooms, members and [`Wire`] messages, and receives [`NodeEvent`]s. Swapping or
-//! upgrading the networking/encryption library should only touch this directory.
+//! terms of rooms, members, invites and [`Wire`] messages, and receives [`NodeEvent`]s.
+//! Swapping or upgrading the networking/encryption library should only touch this directory.
 //!
-//! Each open room has two background tasks (see `room.rs`): one drains the space's event
-//! stream into the node's event channel, the other (only while joining) waits for admission.
+//! Each open room has one background task (see `room.rs`) that waits for admission and drains
+//! the space's event stream into the node's event channel; each open knock topic (see
+//! `knock.rs`) has one that drains its stream. Opening and closing a room or knock topic is
+//! serialized per key (see `slots.rs`), and closing waits until p2panda's stream is gone.
+//!
 //! The event channel is unbounded on purpose: p2panda only completes a local publish or a
 //! membership change after the resulting operation went through its pipeline, whose output
 //! must be drained; a bounded channel back-pressured by the daemon's event handler (which
@@ -13,10 +16,9 @@
 
 mod convert;
 mod identity;
+mod knock;
 mod room;
-
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+mod slots;
 
 use p2panda::node::AckPolicy;
 use p2panda::spaces::Space;
@@ -26,9 +28,12 @@ use p2panda_core::traits::Digest;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::ids::{MemberId, MessageId, RoomId};
+use crate::ids::{InviteId, MemberId, MessageId, RoomId};
 use crate::model::Access;
-use crate::wire::Wire;
+use crate::wire::{Knock, Wire};
+use knock::{KnockSlot, Role};
+use room::RoomSlot;
+use slots::Slots;
 
 pub use identity::{Identity, IdentityError};
 
@@ -63,11 +68,11 @@ pub enum NodeError {
     P2panda(String),
 }
 
-/// Something that happened in an open room.
+/// Something that happened in an open room or on a knock topic.
 #[derive(Debug)]
 pub enum NodeEvent {
-    /// A decrypted application message (including our own, echoed back after publishing).
-    /// It is re-delivered after a restart until [`Ack::ack`] is called.
+    /// A decrypted application message of the room (including our own, echoed back after
+    /// publishing). It is re-delivered after a restart until [`Ack::ack`] is called.
     Message {
         room: RoomId,
         id: MessageId,
@@ -76,40 +81,60 @@ pub enum NodeEvent {
         wire: Wire,
         ack: Ack,
     },
-    /// A node subscribed to the room and published its key bundle, i.e. it asks to join.
+    /// A node subscribed to the room and published its key bundle, i.e. it may be added now.
     /// Also emitted for existing members whose bundle is (re)processed.
     KeyBundle { room: RoomId, member: MemberId },
+    /// `member` knocked on one of our invites (signed by them), naming `room`. Re-delivered
+    /// after a restart until acknowledged.
+    Knock {
+        invite: InviteId,
+        member: MemberId,
+        room: RoomId,
+        ack: Ack,
+    },
     /// We are a member now (emitted once per open, also for rooms joined earlier).
     Joined { room: RoomId },
-    /// The full current member list after a membership change.
+    /// The full current member list, read when the event was emitted. Only emitted while we
+    /// are a member.
     Members {
         room: RoomId,
         members: Vec<(MemberId, Access)>,
     },
-    /// We were removed from the room.
+    /// We were removed from the room (checked against the current membership).
     Ejected { room: RoomId },
     /// A sync session with a peer finished successfully.
     Synced { room: RoomId, peer: MemberId },
 }
 
-/// Acknowledges a delivered message so p2panda will not replay it on the next start.
+/// Acknowledges a delivered operation so p2panda will not replay it on the next start.
+///
+/// p2panda's acknowledgement is a per-author, per-log high-water mark: acking an operation also
+/// stops the replay of every earlier operation of the same author in that log.
 #[derive(Debug)]
-pub struct Ack(Box<ProcessedOperation<Wire>>);
+pub struct Ack(AckInner);
+
+#[derive(Debug)]
+enum AckInner {
+    Room(Box<ProcessedOperation<Wire>>),
+    Knock(Box<ProcessedOperation<Knock>>),
+}
 
 impl Ack {
-    /// Call only after the message has been durably processed.
+    /// Call only after the operation (and everything before it) has been durably processed.
     pub async fn ack(self) -> Result<(), NodeError> {
-        self.0
-            .ack()
-            .await
-            .map_err(|err| NodeError::P2panda(err.to_string()))
+        match self.0 {
+            AckInner::Room(operation) => operation.ack().await,
+            AckInner::Knock(operation) => operation.ack().await,
+        }
+        .map_err(p2panda_err)
     }
 }
 
-/// The running p2panda node and the rooms it has open.
+/// The running p2panda node and the rooms and knock topics it has open.
 pub struct Node {
     inner: p2panda::Node,
-    rooms: Mutex<HashMap<RoomId, room::RoomSlot>>,
+    rooms: Slots<RoomId, RoomSlot>,
+    knocks: Slots<InviteId, KnockSlot>,
     events: mpsc::UnboundedSender<NodeEvent>,
 }
 
@@ -139,7 +164,8 @@ impl Node {
         let (events, events_rx) = mpsc::unbounded_channel();
         let node = Self {
             inner,
-            rooms: Mutex::new(HashMap::new()),
+            rooms: Slots::new(),
+            knocks: Slots::new(),
             events,
         };
         Ok((node, events_rx))
@@ -158,18 +184,23 @@ impl Node {
             .await
             .map_err(p2panda_err)?;
         let id = convert::room_from_space(space.id());
-        let cell = Arc::new(OnceLock::new());
-        let _ = cell.set(space);
-        let tasks = vec![room::spawn_drain(id, subscription, self.events.clone())];
-        self.insert_slot(id, room::RoomSlot { space: cell, tasks });
+        let mut slot = self.rooms.write(id).await;
+        *slot = Some(RoomSlot::created(
+            id,
+            self.inner.id(),
+            space,
+            subscription,
+            self.events.clone(),
+        ));
         Ok(id)
     }
 
     /// Subscribes to a room (no-op if already open). If we are not a member yet this publishes
-    /// our key bundle, which is how a join request reaches the room's managers; a
-    /// [`NodeEvent::Joined`] follows once a manager admits us.
+    /// our key bundle, which a manager needs before it can add us; a [`NodeEvent::Joined`]
+    /// follows once we are a member.
     pub async fn open_room(&self, id: RoomId) -> Result<(), NodeError> {
-        if self.lock_rooms().contains_key(&id) {
+        let mut slot = self.rooms.write(id).await;
+        if slot.is_some() {
             return Ok(());
         }
         let (pending, subscription) = self
@@ -177,25 +208,30 @@ impl Node {
             .space::<Wire>(convert::space_from_room(id))
             .await
             .map_err(p2panda_err)?;
-        let cell = Arc::new(OnceLock::new());
-        let tasks = vec![
-            room::spawn_drain(id, subscription, self.events.clone()),
-            room::spawn_join(id, pending, cell.clone(), self.events.clone()),
-        ];
-        self.insert_slot(id, room::RoomSlot { space: cell, tasks });
+        *slot = Some(RoomSlot::subscribed(
+            id,
+            self.inner.id(),
+            pending,
+            subscription,
+            self.events.clone(),
+        ));
         Ok(())
     }
 
-    /// Stops syncing a room locally. p2panda has no "leave": other members keep us listed.
-    pub fn close_room(&self, id: RoomId) {
-        self.lock_rooms().remove(&id);
+    /// Stops syncing a room locally (no-op if not open). p2panda has no "leave": other members
+    /// keep us listed. Returns once the subscription is gone.
+    pub async fn close_room(&self, id: RoomId) {
+        let mut slot = self.rooms.write(id).await;
+        if let Some(room) = slot.take() {
+            room.close().await;
+        }
     }
 
     /// Encrypts and publishes a message; returns once it is stored locally (delivery to peers
     /// happens in the background, now or whenever they sync).
     pub async fn publish(&self, room: RoomId, wire: Wire) -> Result<MessageId, NodeError> {
-        let space = self.space(room)?;
-        let space = space.get().ok_or(NodeError::NotJoined(room))?;
+        let slot = self.rooms.read(room).await;
+        let space = joined_space(room, slot.as_ref())?;
         let processing = space.publish(wire).await.map_err(|err| match err {
             p2panda::spaces::PublishSpaceError::Validation { err, .. } => {
                 NodeError::NotPermitted(err.to_string())
@@ -216,8 +252,8 @@ impl Node {
     /// Admits a member with write access. Requires manage access.
     pub async fn add_member(&self, room: RoomId, member: MemberId) -> Result<(), NodeError> {
         let key = convert::key_from_member(member)?;
-        let space = self.space(room)?;
-        let space = space.get().ok_or(NodeError::NotJoined(room))?;
+        let slot = self.rooms.read(room).await;
+        let space = joined_space(room, slot.as_ref())?;
         space
             .add(key, AccessLevel::Write)
             .await
@@ -232,14 +268,56 @@ impl Node {
     /// Removes a member; p2panda rotates the room key so they cannot read later messages.
     pub async fn remove_member(&self, room: RoomId, member: MemberId) -> Result<(), NodeError> {
         let key = convert::key_from_member(member)?;
-        let space = self.space(room)?;
-        let space = space.get().ok_or(NodeError::NotJoined(room))?;
+        let slot = self.rooms.read(room).await;
+        let space = joined_space(room, slot.as_ref())?;
         space.remove(key).await.map_err(|err| match err {
             p2panda::spaces::RemoveSpaceMemberError::Validation { err, .. } => {
                 NodeError::NotPermitted(err.to_string())
             }
             other => p2panda_err(other),
         })
+    }
+
+    /// Starts listening for knocks on one of our invites (no-op if already listening).
+    pub async fn listen_for_knocks(&self, invite: InviteId) -> Result<(), NodeError> {
+        let mut slot = self.knocks.write(invite).await;
+        if slot.is_none() {
+            *slot = Some(
+                KnockSlot::open(&self.inner, invite, Role::Listen, self.events.clone()).await?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Stops listening for knocks on `invite` (no-op if not listening).
+    pub async fn stop_listening(&self, invite: InviteId) {
+        self.close_knock_topic(invite, Role::Listen).await;
+    }
+
+    /// The invites we currently listen for knocks on.
+    pub async fn listening(&self) -> Vec<InviteId> {
+        self.knocks
+            .open_keys(|slot| slot.role == Role::Listen)
+            .await
+    }
+
+    /// Knocks on `invite`, asking to be admitted to `room`: publishes a signed knock and keeps
+    /// the topic open so it reaches the inviter (until [`Self::stop_knocking`]).
+    pub async fn knock(&self, invite: InviteId, room: RoomId) -> Result<(), NodeError> {
+        let mut slot = self.knocks.write(invite).await;
+        if slot.is_none() {
+            *slot =
+                Some(KnockSlot::open(&self.inner, invite, Role::Knock, self.events.clone()).await?);
+        }
+        match slot.as_ref() {
+            Some(knock) => knock.knock(room).await,
+            None => Err(NodeError::P2panda("knock topic did not open".into())),
+        }
+    }
+
+    /// Stops knocking on `invite` (no-op if not knocking).
+    pub async fn stop_knocking(&self, invite: InviteId) {
+        self.close_knock_topic(invite, Role::Knock).await;
     }
 
     /// Adds peers to the address book as discovery bootstraps (reachable via `relay`).
@@ -258,23 +336,21 @@ impl Node {
         Ok(())
     }
 
-    fn space(&self, room: RoomId) -> Result<Arc<OnceLock<Space<Wire>>>, NodeError> {
-        self.lock_rooms()
-            .get(&room)
-            .map(|slot| slot.space.clone())
-            .ok_or(NodeError::NotOpen(room))
+    async fn close_knock_topic(&self, invite: InviteId, role: Role) {
+        let mut slot = self.knocks.write(invite).await;
+        if slot.as_ref().is_some_and(|knock| knock.role == role)
+            && let Some(knock) = slot.take()
+        {
+            knock.close().await;
+        }
     }
+}
 
-    fn insert_slot(&self, id: RoomId, slot: room::RoomSlot) {
-        self.lock_rooms().insert(id, slot);
-    }
-
-    fn lock_rooms(&self) -> std::sync::MutexGuard<'_, HashMap<RoomId, room::RoomSlot>> {
-        // A poisoned lock only means another thread panicked mid-insert; the map is still valid.
-        self.rooms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+fn joined_space(room: RoomId, slot: Option<&RoomSlot>) -> Result<&Space<Wire>, NodeError> {
+    slot.ok_or(NodeError::NotOpen(room))?
+        .space
+        .get()
+        .ok_or(NodeError::NotJoined(room))
 }
 
 fn parse_relay(relay: &str) -> Result<RelayUrl, NodeError> {
@@ -286,3 +362,6 @@ fn parse_relay(relay: &str) -> Result<RelayUrl, NodeError> {
 fn p2panda_err(err: impl std::fmt::Display) -> NodeError {
     NodeError::P2panda(err.to_string())
 }
+
+#[cfg(test)]
+mod tests;

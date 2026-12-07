@@ -1,6 +1,6 @@
 //! Identifiers for atch's domain objects.
 //!
-//! All three are 32-byte values rendered as lowercase hex. They are deliberately atch's own
+//! All are 32-byte values rendered as lowercase hex. They are deliberately atch's own
 //! types (not p2panda's) so the RPC surface, the database and the CLI never depend on the
 //! networking library; conversion happens only inside [`crate::node`].
 
@@ -96,6 +96,11 @@ id_type!(
 id_type!(
     /// A message; equal to the hash of the (first) operation that carried it.
     MessageId
+);
+id_type!(
+    /// An invite; equal to the topic its knocks are published on, which is derived from the
+    /// invite's secret (see [`crate::invite::InviteSecret`]).
+    InviteId
 );
 
 #[cfg(test)]

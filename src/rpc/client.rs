@@ -27,9 +27,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-use crate::home::Home;
+use crate::home::{Home, HomeError};
+use crate::ids::MessageId;
 use crate::model::{Event, Invite, Member, MemberRef, Message, Room, Status};
-use crate::rpc::{FileSaved, Request, Response, RoomCreated, RpcError};
+use crate::rpc::{FileSaved, RECV_ACK, Request, Response, RoomCreated, RpcError, check_peer};
 
 /// Failures talking to the daemon.
 #[derive(Debug, Error)]
@@ -41,27 +42,34 @@ pub enum ClientError {
     Io(#[from] io::Error),
     #[error("unexpected daemon response: {0}")]
     Protocol(String),
+    /// The socket is not where only we could have put it, or another user answered on it.
+    #[error("refusing to talk to the daemon socket: {0}")]
+    Untrusted(String),
     /// The daemon handled the request and reported an error.
     #[error(transparent)]
     Rpc(#[from] RpcError),
 }
 
+impl From<HomeError> for ClientError {
+    fn from(err: HomeError) -> Self {
+        ClientError::Untrusted(err.to_string())
+    }
+}
+
 /// Handle to one data dir's daemon.
 #[derive(Clone, Debug)]
 pub struct Client {
-    socket: PathBuf,
+    home: Home,
 }
 
 impl Client {
     pub fn new(home: &Home) -> Self {
-        Self {
-            socket: home.socket(),
-        }
+        Self { home: home.clone() }
     }
 
-    /// Whether a daemon currently accepts connections.
+    /// Whether a daemon currently accepts connections (from us).
     pub async fn is_running(&self) -> bool {
-        UnixStream::connect(&self.socket).await.is_ok()
+        self.connect().await.is_ok()
     }
 
     pub async fn status(&self) -> Result<Status, ClientError> {
@@ -170,19 +178,37 @@ impl Client {
         .await
     }
 
-    /// Unread messages from others; see [`Request::Recv`].
+    /// Unread messages from others (at most `limit`); see [`Request::Recv`]. Unless `peek`,
+    /// they are marked read once this returns `Ok`: if anything fails before, they stay unread.
     pub async fn recv(
         &self,
         room: Option<&str>,
         wait: bool,
         timeout: Option<Duration>,
         peek: bool,
+        limit: Option<u32>,
     ) -> Result<Vec<Message>, ClientError> {
-        self.call(&Request::Recv {
+        let request = Request::Recv {
             room: room.map(str::to_owned),
             wait,
             timeout_ms: timeout.map(duration_ms),
             peek,
+            limit,
+        };
+        let ((_, mut write), value) = self.request(&request).await?;
+        let messages: Vec<Message> =
+            serde_json::from_value(value).map_err(|err| ClientError::Protocol(err.to_string()))?;
+        if !peek && !messages.is_empty() {
+            write.write_all(format!("{RECV_ACK}\n").as_bytes()).await?;
+            write.flush().await?;
+        }
+        Ok(messages)
+    }
+
+    /// Marks messages unread again, e.g. ones that could not be shown.
+    pub async fn mark_unread(&self, messages: &[MessageId]) -> Result<(), ClientError> {
+        self.call(&Request::MarkUnread {
+            messages: messages.to_vec(),
         })
         .await
     }
@@ -244,9 +270,7 @@ impl Client {
         &self,
         request: &Request,
     ) -> Result<(Connection, serde_json::Value), ClientError> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(ClientError::NotRunning)?;
+        let stream = self.connect().await?;
         let (read, mut write) = stream.into_split();
         let mut line =
             serde_json::to_vec(request).map_err(|err| ClientError::Protocol(err.to_string()))?;
@@ -264,6 +288,16 @@ impl Client {
             Response::Ok(value) => Ok(((lines, write), value)),
             Response::Error(err) => Err(err.into()),
         }
+    }
+
+    /// Connects after checking the socket's directory, and that the daemon runs as our user.
+    async fn connect(&self) -> Result<UnixStream, ClientError> {
+        self.home.check_socket_dir()?;
+        let stream = UnixStream::connect(self.home.socket())
+            .await
+            .map_err(ClientError::NotRunning)?;
+        check_peer(&stream).map_err(|err| ClientError::Untrusted(err.to_string()))?;
+        Ok(stream)
     }
 }
 

@@ -90,13 +90,34 @@ async fn file_transfer_with_offline_receiver() {
     // Never overwrite.
     bob.fails(&["file", "save", id, "--out", out_dir.to_str().unwrap()], 2)
         .await;
+
+    // Never write through a symlink planted at the target name, dangling or not.
+    let victim = bob.home().join("victim");
+    std::fs::write(&victim, b"keep me").unwrap();
+    let trap = bob.home().join("trap");
+    std::fs::create_dir(&trap).unwrap();
+    std::os::unix::fs::symlink(&victim, trap.join("report.bin")).unwrap();
+    bob.fails(&["file", "save", id, "--out", trap.to_str().unwrap()], 2)
+        .await;
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+    let dangling = bob.home().join("dangling");
+    std::fs::create_dir(&dangling).unwrap();
+    std::os::unix::fs::symlink(bob.home().join("nowhere"), dangling.join("report.bin")).unwrap();
+    bob.fails(
+        &["file", "save", id, "--out", dangling.to_str().unwrap()],
+        2,
+    )
+    .await;
+    assert!(!bob.home().join("nowhere").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_files_are_rejected_before_sending() {
     let net = network();
     let alice = Peer::new(&net, "alice").await;
-    alice.create_room("files").await;
+    let bob = Peer::new(&net, "bob").await;
+    let code = alice.create_room("files").await;
+    bob.join(&code).await;
     let path = alice.home().join("big.bin");
     let file = std::fs::File::create(&path).unwrap();
     file.set_len(atch::files::MAX_FILE_SIZE + 1).unwrap();
@@ -104,6 +125,19 @@ async fn oversized_files_are_rejected_before_sending() {
         .fails(&["send", "files", "--file", path.to_str().unwrap()], 2)
         .await;
     assert!(err["error"]["message"].as_str().unwrap().contains("limit"));
+
+    // Nothing was stored or published: bob gets alice's next message and nothing before it.
+    let history = alice.ok(&["msg", "list", "files"]).await;
+    assert_eq!(history.as_array().unwrap().len(), 0, "{history}");
+    alice.send("files", "after").await;
+    let got = bob.recv_until(&["after"]).await;
+    assert_eq!(got, ["after"]);
+    let history = bob.ok(&["msg", "list", "files"]).await;
+    assert_eq!(history.as_array().unwrap().len(), 1, "{history}");
+    let stored = std::fs::read_dir(alice.home().join("files"))
+        .map(|dir| dir.count())
+        .unwrap_or(0);
+    assert_eq!(stored, 0);
 }
 
 /// Spike Q7 measurement (slow; run explicitly): largest allowed file end to end.

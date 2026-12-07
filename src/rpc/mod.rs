@@ -10,18 +10,30 @@
 //! `subscribe` is the exception: after `{"ok":null}` the daemon keeps writing one
 //! [`crate::model::Event`] per line until the client disconnects.
 //!
+//! `recv` (unless `peek`) adds one step: after reading the answer the client sends
+//! [`RECV_ACK`] on its own line. Only then do the returned messages stay marked read; if the
+//! client hangs up or dies first, the daemon marks them unread again.
+//!
+//! Both sides only talk to a peer running as the same user (checked with `SO_PEERCRED`).
+//!
 //! Use [`Client`] rather than speaking the protocol by hand.
 
 mod client;
 
+use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::net::UnixStream;
 
+use crate::ids::MessageId;
 use crate::model::{FileInfo, Invite, Room};
 
 pub use client::{Client, ClientError};
+
+/// The line a client sends after reading a `recv` answer, confirming it received the messages.
+pub const RECV_ACK: &str = "ack";
 
 /// A request. Targets (`room`, `member`, `message`) are names or (prefixes of) hex ids.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,13 +82,19 @@ pub enum Request {
         text: Option<String>,
         file: Option<PathBuf>,
     },
-    /// Unread messages from others. With `wait`, blocks until at least one exists or
-    /// `timeout_ms` passes (then fails with [`ErrorKind::Timeout`]).
+    /// Unread messages from others, oldest arrival first, at most `limit`. With `wait`,
+    /// blocks until at least one exists or `timeout_ms` passes (then fails with
+    /// [`ErrorKind::Timeout`]). Unless `peek`, see [`RECV_ACK`].
     Recv {
         room: Option<String>,
         wait: bool,
         timeout_ms: Option<u64>,
         peek: bool,
+        limit: Option<u32>,
+    },
+    /// Hands messages back: they become unread again (e.g. a client could not show them).
+    MarkUnread {
+        messages: Vec<MessageId>,
     },
     MsgList {
         room: String,
@@ -146,6 +164,20 @@ impl RpcError {
     }
 }
 
+/// Fails unless the process at the other end of `stream` runs as our user.
+pub fn check_peer(stream: &UnixStream) -> io::Result<()> {
+    let peer = stream.peer_cred()?.uid();
+    let me = crate::home::current_uid();
+    if peer == me {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("peer runs as uid {peer}, not {me}"),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +191,13 @@ mod tests {
         );
         let json = serde_json::to_value(Request::Status).unwrap();
         assert_eq!(json, serde_json::json!({"method": "status"}));
+    }
+
+    #[tokio::test]
+    async fn peers_of_the_same_user_are_accepted() {
+        let (a, b) = UnixStream::pair().unwrap();
+        check_peer(&a).unwrap();
+        check_peer(&b).unwrap();
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use sqlx::Row;
 
 use super::{Store, StoreError, now_ms, parse};
-use crate::ids::RoomId;
+use crate::ids::{InviteId, RoomId};
 use crate::model::{Access, Room, RoomState};
 
 /// A room's local bookkeeping row.
@@ -14,6 +14,8 @@ pub struct RoomRow {
     pub state: RoomState,
     /// Display name we last announced in this room, if any.
     pub announced_name: Option<String>,
+    /// While joining: the invite we knock on (re-knocked after a restart).
+    pub join_invite: Option<InviteId>,
 }
 
 impl Store {
@@ -46,38 +48,59 @@ impl Store {
             name: candidate,
             state,
             announced_name: None,
+            join_invite: None,
         })
     }
 
     pub async fn room(&self, id: RoomId) -> Result<Option<RoomRow>, StoreError> {
-        let row = sqlx::query("SELECT id, name, state, announced_name FROM rooms WHERE id = ?")
-            .bind(id.to_hex())
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT id, name, state, announced_name, join_invite FROM rooms WHERE id = ?",
+        )
+        .bind(id.to_hex())
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(room_row).transpose()
     }
 
     async fn room_by_name(&self, name: &str) -> Result<Option<RoomRow>, StoreError> {
-        let row = sqlx::query("SELECT id, name, state, announced_name FROM rooms WHERE name = ?")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT id, name, state, announced_name, join_invite FROM rooms WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(room_row).transpose()
     }
 
     /// All rooms, oldest first.
     pub async fn room_rows(&self) -> Result<Vec<RoomRow>, StoreError> {
-        sqlx::query("SELECT id, name, state, announced_name FROM rooms ORDER BY created_at")
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .map(room_row)
-            .collect()
+        sqlx::query(
+            "SELECT id, name, state, announced_name, join_invite FROM rooms ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(room_row)
+        .collect()
     }
 
     pub async fn set_room_state(&self, id: RoomId, state: RoomState) -> Result<(), StoreError> {
         sqlx::query("UPDATE rooms SET state = ? WHERE id = ?")
             .bind(state.as_str())
+            .bind(id.to_hex())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets (or clears) the invite we knock on while joining `id`.
+    pub async fn set_join_invite(
+        &self,
+        id: RoomId,
+        invite: Option<InviteId>,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE rooms SET join_invite = ? WHERE id = ?")
+            .bind(invite.map(|i| i.to_hex()))
             .bind(id.to_hex())
             .execute(&self.pool)
             .await?;
@@ -130,6 +153,10 @@ fn room_row(row: sqlx::sqlite::SqliteRow) -> Result<RoomRow, StoreError> {
         name: row.try_get("name")?,
         state: room_state(row.try_get("state")?)?,
         announced_name: row.try_get("announced_name")?,
+        join_invite: row
+            .try_get::<Option<String>, _>("join_invite")?
+            .map(|id| parse("rooms.join_invite", id))
+            .transpose()?,
     })
 }
 

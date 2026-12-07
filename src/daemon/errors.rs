@@ -38,7 +38,11 @@ impl From<ResolveError> for RpcError {
 
 impl From<InviteError> for RpcError {
     fn from(err: InviteError) -> Self {
-        RpcError::new(ErrorKind::InvalidArgument, err.to_string())
+        let kind = match err {
+            InviteError::Random(_) => ErrorKind::Internal,
+            _ => ErrorKind::InvalidArgument,
+        };
+        RpcError::new(kind, err.to_string())
     }
 }
 

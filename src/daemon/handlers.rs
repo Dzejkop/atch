@@ -11,13 +11,13 @@ use tokio::time::Instant;
 
 use super::Daemon;
 use super::errors::{internal, invalid, not_permitted};
-use super::events::write_file;
+use super::files::Finished;
 use crate::files;
 use crate::ids::{MessageId, RoomId};
-use crate::invite::{self, InviteCode};
+use crate::invite::InviteCode;
 use crate::model::{
-    DaemonStatus, Event, FileInfo, Invite, Member, MemberRef, MemberState, Message, NetworkStatus,
-    Room, RoomState, Status, clean_name,
+    DaemonStatus, Event, Member, MemberRef, MemberState, Message, NetworkStatus, Room, RoomState,
+    Status, clean_name,
 };
 use crate::resolve::{Candidate, resolve};
 use crate::rpc::{ErrorKind, FileSaved, Request, RoomCreated, RpcError};
@@ -25,7 +25,7 @@ use crate::store::{NewMessage, RoomRow, now_ms};
 use crate::wire::Wire;
 
 /// Lifetime and uses of the invite minted together with a new room.
-const CREATE_INVITE_TTL_SECS: u64 = 3600;
+const CREATE_INVITE_TTL: Duration = Duration::from_secs(3600);
 const CREATE_INVITE_USES: u32 = 1;
 
 /// Longest text message; longer content should be sent with `--file`.
@@ -45,7 +45,10 @@ impl Daemon {
                 uses,
             } => {
                 let row = self.resolve_room(&room).await?;
-                json(self.mint_invite(&row, ttl_secs, uses).await?)
+                json(
+                    self.mint_invite(&row, Duration::from_secs(ttl_secs), uses)
+                        .await?,
+                )
             }
             Request::RoomJoin { code, timeout_ms } => {
                 json(self.room_join(&code, timeout_ms).await?)
@@ -69,6 +72,10 @@ impl Daemon {
                 before,
             } => json(self.msg_list(&room, limit, before.as_deref()).await?),
             Request::FileSave { message, out } => json(self.file_save(&message, &out).await?),
+            Request::MarkUnread { messages } => {
+                self.store.mark_unread(&messages).await?;
+                json(())
+            }
             Request::Recv { .. } | Request::Subscribe | Request::Shutdown => {
                 Err(internal("request must be handled by the connection"))
             }
@@ -107,7 +114,8 @@ impl Daemon {
     }
 
     async fn set_name(&self, name: &str) -> Result<(), RpcError> {
-        let name = clean_name(name).ok_or_else(|| invalid("display name is empty"))?;
+        let name = clean_name(name)
+            .ok_or_else(|| invalid("invalid display name (empty, or looks like a hex id)"))?;
         {
             let mut identity = self.identity();
             identity.set_name(name);
@@ -124,7 +132,8 @@ impl Daemon {
     }
 
     async fn room_create(&self, name: &str) -> Result<RoomCreated, RpcError> {
-        let name = clean_name(name).ok_or_else(|| invalid("room name is empty"))?;
+        let name = clean_name(name)
+            .ok_or_else(|| invalid("invalid room name (empty, or looks like a hex id)"))?;
         if self
             .store
             .room_rows()
@@ -141,7 +150,7 @@ impl Daemon {
             .await?;
         self.announce(id).await?;
         let invite = self
-            .mint_invite(&row, CREATE_INVITE_TTL_SECS, CREATE_INVITE_USES)
+            .mint_invite(&row, CREATE_INVITE_TTL, CREATE_INVITE_USES)
             .await?;
         Ok(RoomCreated {
             room: self.room(id).await?,
@@ -149,83 +158,40 @@ impl Daemon {
         })
     }
 
-    async fn mint_invite(
-        &self,
-        row: &RoomRow,
-        ttl_secs: u64,
-        uses: u32,
-    ) -> Result<Invite, RpcError> {
-        if uses == 0 || ttl_secs == 0 {
-            return Err(invalid(
-                "an invite needs a positive ttl and at least one use",
-            ));
-        }
-        if row.state != RoomState::Joined || !self.can_manage(row.id).await? {
-            return Err(not_permitted(
-                "only room managers can invite (the room creator is a manager)",
-            ));
-        }
-        let expires_at_ms = now_ms().saturating_add(ttl_secs.saturating_mul(1000));
-        self.store
-            .insert_invite(row.id, expires_at_ms, uses)
-            .await?;
-
-        let others = self
-            .store
-            .members(row.id, &[MemberState::Member])
-            .await?
-            .into_iter()
-            .filter(|m| !m.me)
-            .map(|m| m.id);
-        let peers = std::iter::once(self.me())
-            .chain(others)
-            .take(invite::MAX_PEERS)
-            .collect();
-        let code = InviteCode {
-            room: row.id,
-            name: row.name.clone(),
-            peers,
-            relays: self.network.relays.iter().take(4).cloned().collect(),
-        }
-        .encode()?;
-        Ok(Invite {
-            code,
-            room: crate::model::RoomRef {
-                id: row.id,
-                name: row.name.clone(),
-            },
-            expires_at_ms,
-            uses,
-        })
-    }
-
+    /// Subscribes to the room, knocks on the invite and waits until admitted. Works for a room
+    /// we left or were removed from, too (a removed member needs a manual `room admit`).
     async fn room_join(&self, code: &str, timeout_ms: Option<u64>) -> Result<Room, RpcError> {
         let invite = InviteCode::decode(code)?;
         let id = invite.room;
-        if let Some(row) = self.store.room(id).await? {
-            match row.state {
-                RoomState::Joined => return self.room(id).await,
-                RoomState::Ejected => {
-                    return Err(not_permitted(format!(
-                        "you were removed from room `{}`",
-                        row.name
-                    )));
-                }
-                RoomState::Joining | RoomState::Left => {}
-            }
-        }
-        let name = clean_name(&invite.name).unwrap_or_else(|| id.short());
-        self.store
-            .insert_room(id, &name, RoomState::Joining)
-            .await?;
-        self.store.set_room_state(id, RoomState::Joining).await?;
-        if let Some(relay) = invite.relays.first() {
-            self.node.add_bootstraps(&invite.peers, relay).await?;
-        }
-
         // Subscribe before opening so the admission event cannot slip past us.
         let mut events = self.events.subscribe();
-        self.node.open_room(id).await?;
+        let name = {
+            let _lifecycle = self.lifecycle.lock().await;
+            let row = match self.store.room(id).await? {
+                Some(row) if row.state == RoomState::Joined => return self.room(id).await,
+                Some(row) => row,
+                None => {
+                    let name = clean_name(&invite.name).unwrap_or_else(|| id.short());
+                    self.store
+                        .insert_room(id, &name, RoomState::Joining)
+                        .await?
+                }
+            };
+            self.store.set_room_state(id, RoomState::Joining).await?;
+            if let Some(previous) = row.join_invite.filter(|i| *i != invite.secret.id()) {
+                self.node.stop_knocking(previous).await;
+            }
+            self.store
+                .set_join_invite(id, Some(invite.secret.id()))
+                .await?;
+            if let Some(relay) = invite.relays.first() {
+                self.node.add_bootstraps(&invite.peers, relay).await?;
+            }
+            self.node.open_room(id).await?;
+            self.node.knock(invite.secret.id(), id).await?;
+            row.name
+        };
+
         let deadline = deadline(timeout_ms);
         loop {
             if let Some(row) = self.store.room(id).await?
@@ -287,12 +253,24 @@ impl Daemon {
     }
 
     async fn room_leave(&self, room: &str) -> Result<Room, RpcError> {
-        let row = self.resolve_room(room).await?;
-        self.node.close_room(row.id);
-        if row.state.is_active() {
-            self.store.set_room_state(row.id, RoomState::Left).await?;
+        let id = self.resolve_room(room).await?.id;
+        {
+            let _lifecycle = self.lifecycle.lock().await;
+            let row = self
+                .store
+                .room(id)
+                .await?
+                .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "room not found"))?;
+            self.node.close_room(row.id).await;
+            if let Some(invite) = row.join_invite {
+                self.node.stop_knocking(invite).await;
+                self.store.set_join_invite(row.id, None).await?;
+            }
+            if row.state.is_active() {
+                self.store.set_room_state(row.id, RoomState::Left).await?;
+            }
         }
-        self.room(row.id).await
+        self.room(id).await
     }
 
     async fn send(
@@ -315,46 +293,45 @@ impl Daemon {
                 "text is longer than {MAX_TEXT_BYTES} bytes; send it with --file"
             )));
         }
-        let (id, file) = match (file, &text) {
-            (Some(path), _) => {
-                let (id, info) = self.send_file(row.id, path, text.clone()).await?;
-                (id, Some(info))
-            }
+        match (file, text) {
+            (Some(path), caption) => self.send_file(row.id, path, caption).await,
             (None, Some(body)) => {
                 let wire = Wire::Text { body: body.clone() };
-                (self.node.publish(row.id, wire).await?, None)
+                let id = self.node.publish(row.id, wire).await?;
+                let new = NewMessage {
+                    id,
+                    room: row.id,
+                    author: self.me(),
+                    sent_at_ms: now_ms(),
+                    text: Some(body),
+                    file: None,
+                };
+                // Subscribers (e.g. the TUI) should see what any client of this daemon sends.
+                // If our own operation's echo got here first, it was stored and published
+                // there already.
+                if let Some(message) = self.store.insert_message(&new).await? {
+                    self.publish_event(Event::Message {
+                        message: message.clone(),
+                    });
+                    return Ok(message);
+                }
+                self.store
+                    .message(id)
+                    .await?
+                    .ok_or_else(|| internal("sent message vanished"))
             }
-            (None, None) => return Err(invalid("nothing to send: give text or --file")),
-        };
-        let new = NewMessage {
-            id,
-            room: row.id,
-            author: self.me(),
-            sent_at_ms: now_ms(),
-            text,
-            file,
-        };
-        // Subscribers (e.g. the TUI) should see what any client of this daemon sends. If our
-        // own operation's echo got here first, it was stored and published there already.
-        if let Some(message) = self.store.insert_message(&new).await? {
-            self.publish_event(Event::Message {
-                message: message.clone(),
-            });
-            return Ok(message);
+            (None, None) => Err(invalid("nothing to send: give text or --file")),
         }
-        self.store
-            .message(id)
-            .await?
-            .ok_or_else(|| internal("sent message vanished"))
     }
 
-    /// Publishes a file as a start operation plus chunks and keeps a local copy.
+    /// Publishes a file as a start operation plus chunks, then stores it the same way the
+    /// echo of those operations does (whichever comes first wins; the other is a no-op).
     async fn send_file(
         &self,
         room: RoomId,
         path: &Path,
         caption: Option<String>,
-    ) -> Result<(MessageId, FileInfo), RpcError> {
+    ) -> Result<Message, RpcError> {
         if !path.is_absolute() {
             return Err(invalid("file path must be absolute"));
         }
@@ -387,17 +364,16 @@ impl Daemon {
             first.get_or_insert(id);
         }
         let id = first.ok_or_else(|| internal("file produced no chunks"))?;
-        write_file(&self.home.files_dir().join(id.to_hex()), &data)
-            .await
-            .map_err(|err| internal(format!("cannot store file copy: {err}")))?;
-        Ok((
+        let finished = Finished {
             id,
-            FileInfo {
-                name,
-                size: data.len() as u64,
-                blake3: data_encoding::HEXLOWER.encode(&hash),
-            },
-        ))
+            room,
+            author: self.me(),
+            sent_at_ms: now_ms(),
+            name,
+            caption,
+            data: &data,
+        };
+        Ok(self.deliver_file(&finished).await?)
     }
 
     /// See [`Request::Recv`]. Gives up quietly (claiming nothing) if the client hangs up.
@@ -407,7 +383,8 @@ impl Daemon {
         wait: bool,
         timeout_ms: Option<u64>,
         peek: bool,
-        gone: &mut oneshot::Receiver<()>,
+        limit: Option<u32>,
+        gone: &mut oneshot::Receiver<Option<String>>,
     ) -> Result<Vec<Message>, RpcError> {
         let room = match room {
             Some(query) => Some(self.resolve_room(query).await?.id),
@@ -417,7 +394,7 @@ impl Daemon {
         loop {
             // Subscribe before querying so a message arriving in between still wakes us.
             let mut events = self.events.subscribe();
-            let messages = self.store.take_unread(room, peek).await?;
+            let messages = self.store.take_unread(room, peek, limit).await?;
             if !messages.is_empty() || !wait {
                 return Ok(messages);
             }
@@ -476,15 +453,7 @@ impl Daemon {
         } else {
             out.to_owned()
         };
-        if target.exists() {
-            return Err(invalid(format!(
-                "{} already exists; refusing to overwrite",
-                target.display()
-            )));
-        }
-        tokio::fs::copy(self.home.files_dir().join(id.to_hex()), &target)
-            .await
-            .map_err(|err| internal(format!("cannot write {}: {err}", target.display())))?;
+        save_copy(&self.home.files_dir().join(id.to_hex()), &target).await?;
         Ok(FileSaved { path: target, file })
     }
 
@@ -538,6 +507,49 @@ fn resolve_member(query: &str, members: Vec<Member>) -> Result<Member, RpcError>
         })
         .collect();
     Ok(resolve("member", query, &candidates)?)
+}
+
+/// Copies `source` to a new file at `target`. Refuses to overwrite anything, including a
+/// symlink placed at `target` (`O_CREAT | O_EXCL` never follows one), and removes a partial copy
+/// if writing fails.
+async fn save_copy(source: &Path, target: &Path) -> Result<(), RpcError> {
+    let mut input = tokio::fs::File::open(source)
+        .await
+        .map_err(|err| internal(format!("cannot read stored file: {err}")))?;
+    let mut output = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .await
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(invalid(format!(
+                "{} already exists; refusing to overwrite",
+                target.display()
+            )));
+        }
+        Err(err) => {
+            return Err(internal(format!(
+                "cannot write {}: {err}",
+                target.display()
+            )));
+        }
+    };
+    let copied = async {
+        tokio::io::copy(&mut input, &mut output).await?;
+        output.sync_all().await
+    }
+    .await;
+    if let Err(err) = copied {
+        drop(output);
+        let _ = tokio::fs::remove_file(target).await;
+        return Err(internal(format!(
+            "cannot write {}: {err}",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 fn json<T: Serialize>(value: T) -> Result<Value, RpcError> {

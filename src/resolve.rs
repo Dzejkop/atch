@@ -3,13 +3,14 @@
 //! Agents and humans refer to things by name or by (a prefix of) the hex id. The rules, in
 //! order:
 //!
-//! 1. an exact name match, if exactly one candidate has that name;
-//! 2. an exact (full) id match;
+//! 1. an exact (full) id match;
+//! 2. an exact name match, if exactly one candidate has that name;
 //! 3. a unique id prefix (case-insensitive).
 //!
-//! Names are tried first because they are what people type; ids always work as the fallback.
-//! Names are only hints (members choose their own), so ambiguity is an error rather than a
-//! guess.
+//! Names are only hints (members choose their own), so they must never let one candidate pass
+//! for another: if the query is the name of one candidate and also (a prefix of) the id of a
+//! different one, it is ambiguous. Ambiguity is always an error rather than a guess. (Names
+//! that look like hex ids are refused up front, see [`crate::model::clean_name`].)
 
 use thiserror::Error;
 
@@ -43,17 +44,6 @@ pub fn resolve<T: Clone>(
     candidates: &[Candidate<T>],
 ) -> Result<T, ResolveError> {
     let query = query.trim();
-    let by_name: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.name.as_deref() == Some(query))
-        .collect();
-    if let [only] = by_name.as_slice() {
-        return Ok(only.value.clone());
-    }
-    if by_name.len() > 1 {
-        return Err(ambiguous(kind, query, &by_name));
-    }
-
     let lower = query.to_ascii_lowercase();
     if lower.is_empty() {
         return Err(not_found(kind, query));
@@ -61,14 +51,31 @@ pub fn resolve<T: Clone>(
     if let Some(exact) = candidates.iter().find(|c| c.id_hex == lower) {
         return Ok(exact.value.clone());
     }
+
+    let by_name: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.name.as_deref() == Some(query))
+        .collect();
     let by_prefix: Vec<_> = candidates
         .iter()
         .filter(|c| c.id_hex.starts_with(&lower))
         .collect();
-    match by_prefix.as_slice() {
-        [] => Err(not_found(kind, query)),
-        [only] => Ok(only.value.clone()),
-        many => Err(ambiguous(kind, query, many)),
+    match (by_name.as_slice(), by_prefix.as_slice()) {
+        ([], []) => Err(not_found(kind, query)),
+        ([only], prefixed) | ([], prefixed @ [only])
+            if prefixed.iter().all(|c| c.id_hex == only.id_hex) =>
+        {
+            Ok(only.value.clone())
+        }
+        (named, prefixed) => {
+            let mut matches: Vec<&Candidate<T>> = named.to_vec();
+            for candidate in prefixed {
+                if !matches.iter().any(|m| m.id_hex == candidate.id_hex) {
+                    matches.push(candidate);
+                }
+            }
+            Err(ambiguous(kind, query, &matches))
+        }
     }
 }
 
@@ -117,8 +124,29 @@ mod tests {
     }
 
     #[test]
-    fn exact_name_wins() {
+    fn exact_name_resolves() {
         assert_eq!(resolve("member", "alice", &candidates()), Ok(1));
+    }
+
+    #[test]
+    fn a_name_cannot_pass_for_another_candidates_id() {
+        let mut candidates = candidates();
+        // Value 4 names itself after value 1's full id, value 3 after value 2's id prefix.
+        candidates[3].name = Some("aaaa1111".into());
+        candidates[2].name = Some("aaaa2".into());
+        assert_eq!(
+            resolve("member", "aaaa1111", &candidates),
+            Ok(1),
+            "full id wins"
+        );
+        let err = resolve("member", "aaaa2", &candidates).unwrap_err();
+        assert!(
+            matches!(err, ResolveError::Ambiguous { ref matches, .. } if matches.len() == 2),
+            "{err:?}"
+        );
+        // A name that is also a prefix of its own id is fine.
+        candidates[2].name = Some("bbbb".into());
+        assert_eq!(resolve("member", "bbbb", &candidates), Ok(3));
     }
 
     #[test]

@@ -74,49 +74,54 @@ impl Store {
         row.map(|row| self.to_message(row)).transpose()
     }
 
-    /// Unread messages from others (optionally in one room), oldest arrival first.
+    /// Unread messages from others (optionally in one room), oldest arrival first, at most
+    /// `limit` of them.
     ///
-    /// Unless `peek`, they are marked read. Each row is claimed with a conditional update, so
-    /// two concurrent callers never both receive the same message.
+    /// Unless `peek`, they are marked read in the same transaction that selects them, so
+    /// concurrent callers each get a disjoint batch, each in arrival order.
     pub async fn take_unread(
         &self,
         room: Option<RoomId>,
         peek: bool,
+        limit: Option<u32>,
     ) -> Result<Vec<Message>, StoreError> {
+        let limit = limit.map_or(-1, i64::from);
+        let room = room.map(|r| r.to_hex());
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(select_messages!(
-            "WHERE g.read = 0 AND (?1 IS NULL OR g.room_id = ?1) ORDER BY g.seq"
+            "WHERE g.read = 0 AND (?1 IS NULL OR g.room_id = ?1) ORDER BY g.seq LIMIT ?2"
         ))
-        .bind(room.map(|r| r.to_hex()))
-        .fetch_all(&self.pool)
+        .bind(&room)
+        .bind(limit)
+        .fetch_all(&mut *tx)
         .await?;
-        let mut messages = Vec::with_capacity(rows.len());
-        for row in rows {
-            let seq: i64 = row.try_get("seq")?;
-            let message = self.to_message(row)?;
-            if !peek {
-                let claimed =
-                    sqlx::query("UPDATE messages SET read = 1 WHERE seq = ? AND read = 0")
-                        .bind(seq)
-                        .execute(&self.pool)
-                        .await?;
-                if claimed.rows_affected() == 0 {
-                    continue;
-                }
+        let messages = rows
+            .into_iter()
+            .map(|row| self.to_message(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !peek {
+            for message in &messages {
+                sqlx::query("UPDATE messages SET read = 1 WHERE id = ?")
+                    .bind(message.id.to_hex())
+                    .execute(&mut *tx)
+                    .await?;
             }
-            messages.push(message);
         }
+        tx.commit().await?;
         Ok(messages)
     }
 
     /// Undoes [`Self::take_unread`] for messages that could not be handed to the client.
     pub async fn mark_unread(&self, ids: &[MessageId]) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
         for id in ids {
             sqlx::query("UPDATE messages SET read = 0 WHERE id = ? AND author != ?")
                 .bind(id.to_hex())
                 .bind(self.me.to_hex())
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -190,11 +195,15 @@ mod tests {
     use super::*;
 
     fn text(id: u8, room: RoomId, author: MemberId) -> NewMessage {
+        sent_at(id, room, author, 1_000 * u64::from(id))
+    }
+
+    fn sent_at(id: u8, room: RoomId, author: MemberId, sent_at_ms: u64) -> NewMessage {
         NewMessage {
             id: MessageId::from_bytes([id; 32]),
             room,
             author,
-            sent_at_ms: 1,
+            sent_at_ms,
             text: Some(format!("m{id}")),
             file: None,
         }
@@ -234,21 +243,80 @@ mod tests {
         store.insert_message(&text(2, r1, me)).await.unwrap();
         store.insert_message(&text(3, r2, other)).await.unwrap();
 
-        let peeked = store.take_unread(None, true).await.unwrap();
+        let peeked = store.take_unread(None, true, None).await.unwrap();
         assert_eq!(peeked.len(), 2, "own messages are never unread");
 
-        let only_r2 = store.take_unread(Some(r2), false).await.unwrap();
+        let only_r2 = store.take_unread(Some(r2), false, None).await.unwrap();
         assert_eq!(only_r2.len(), 1);
         assert_eq!(only_r2[0].text.as_deref(), Some("m3"));
 
-        let rest = store.take_unread(None, false).await.unwrap();
+        let rest = store.take_unread(None, false, None).await.unwrap();
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].room.name, "one");
-        assert!(store.take_unread(None, false).await.unwrap().is_empty());
+        assert!(
+            store
+                .take_unread(None, false, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        // A late-arriving (older) message is still delivered.
-        store.insert_message(&text(4, r1, other)).await.unwrap();
-        assert_eq!(store.take_unread(None, false).await.unwrap().len(), 1);
+        // A late-arriving message that was *sent* long before everything read so far is still
+        // delivered: the cursor is about arrival, not the sender's clock.
+        store
+            .insert_message(&sent_at(4, r1, other, 1))
+            .await
+            .unwrap();
+        let late = store.take_unread(None, false, None).await.unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].text.as_deref(), Some("m4"));
+        assert!(late[0].sent_at_ms < rest[0].sent_at_ms);
+    }
+
+    #[tokio::test]
+    async fn concurrent_takers_get_disjoint_ordered_batches() {
+        let (_dir, store) = store().await;
+        let room = room(&store, 1, "r").await;
+        let other = MemberId::from_bytes([1; 32]);
+        for id in 1..=40 {
+            // Sent in reverse, so arrival order differs from the sender's clock.
+            let message = sent_at(id, room, other, 100 - u64::from(id));
+            store.insert_message(&message).await.unwrap();
+        }
+        let takers = (0..8).map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                loop {
+                    let batch = store.take_unread(None, false, Some(3)).await.unwrap();
+                    if batch.is_empty() {
+                        return got;
+                    }
+                    assert!(batch.len() <= 3);
+                    let ids: Vec<u8> = batch.iter().map(|m| m.id.as_bytes()[0]).collect();
+                    assert!(
+                        ids.windows(2).all(|w| w[0] < w[1]),
+                        "arrival order: {ids:?}"
+                    );
+                    got.extend(ids);
+                }
+            })
+        });
+        let mut all: Vec<u8> = Vec::new();
+        for taker in takers {
+            all.extend(taker.await.unwrap());
+        }
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            (1..=40).collect::<Vec<u8>>(),
+            "every message exactly once"
+        );
+
+        let ids: Vec<_> = (1..=2).map(|id| MessageId::from_bytes([id; 32])).collect();
+        store.mark_unread(&ids).await.unwrap();
+        let again = store.take_unread(None, false, None).await.unwrap();
+        assert_eq!(again.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
     }
 
     #[tokio::test]

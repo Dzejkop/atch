@@ -1,4 +1,4 @@
-//! What atch puts inside an encrypted room.
+//! What atch puts on the network.
 //!
 //! Every p2panda space operation carries one [`Wire`] value (p2panda CBOR-encodes it and
 //! encrypts it towards the room's members). This is atch's own application protocol, kept
@@ -8,6 +8,8 @@
 //! start operation's hash; see [`crate::files`] for the chunking rules. Keeping file content
 //! inside the space means files get the same end-to-end encryption and offline catch-up as
 //! text.
+//!
+//! [`Knock`] is the only thing atch publishes outside a room: on an invite's knock topic.
 
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
@@ -34,4 +36,12 @@ pub enum Wire {
         index: u32,
         data: ByteBuf,
     },
+}
+
+/// Published (signed, unencrypted) on an invite's knock topic by someone who holds the invite
+/// code and wants to be admitted. The operation's author is who gets admitted; `room` only
+/// guards against a knock meant for another room.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Knock {
+    pub room: ByteArray<32>,
 }

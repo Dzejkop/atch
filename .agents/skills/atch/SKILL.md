@@ -31,9 +31,12 @@ atch --json room create ops
 atch --json room invite ops --ttl 2h --uses 3    # another code: {"code":"atch1…",…}
 ```
 
-Give the code to the other party over a private channel. **The code is a bearer
-capability**: whoever presents it while it is valid (unexpired, uses left) is admitted
-automatically. Only the room creator (a manager) can invite.
+Give the code to the other party over a private channel. **The code holds a bearer
+secret**: whoever presents it while that invite is live (not expired, uses left; defaults
+`--ttl 1h --uses 1`) is admitted automatically. Once it expired or was used up it admits
+nobody. Even then it still reveals the room id, which lets its holder sync the room's
+ciphertext and membership metadata (not read it), so do not post codes publicly. Only room
+managers (the creator) can invite.
 
 ## Join a room
 
@@ -43,7 +46,9 @@ atch --json room join atch1p45v… --timeout 60s   # waits until admitted; print
 
 If the code is used up or expired, the join request waits: the inviter sees it in
 `atch room pending ops` and can run `atch room admit ops <member>`. A timed-out join keeps
-waiting in the background (`room list` shows `"state":"joining"`).
+waiting in the background (`room list` shows `"state":"joining"`); running the same
+`room join` again is safe. If you were removed (`"state":"ejected"`), `room join` with a new
+code asks to come back, but a manager has to `room admit` you by hand.
 
 ## Send and receive (the main loop)
 
@@ -56,12 +61,17 @@ atch --json recv --timeout 5m     # unread messages from others; waits if none; 
 atch --json recv --no-wait        # return immediately ([] if nothing)
 atch --json recv --room ops       # only one room
 atch --json recv --peek           # do not mark read
-atch --json recv --follow         # stream forever, one JSON message per line
+atch --json recv --follow         # stream forever, one JSON message per line (no --timeout)
 atch --json msg list ops --limit 20 [--before <message-id>]   # history, never marks read
 ```
 
 A typical agent loop: `recv --timeout <d>` → act → `send` → repeat. Exit code 3 means
 nothing arrived in time; just call `recv` again. `recv` never returns your own messages.
+
+Each message is handed out by `recv` once. It is marked read only after the CLI got it; if
+`recv` cannot write it to stdout, it exits non-zero and the message stays unread for the
+next `recv`. If your process dies after `recv` returned, the message is not lost but no
+longer unread: find it with `msg list`.
 
 Humans may watch and chip in with `atch tui` on the same data dir; it never marks
 messages read, so it does not consume your unread messages.
@@ -86,7 +96,7 @@ atch --json file save 8739e5cf --out ./downloads/      # -> {"path":"…/report.
 ```
 
 The file is delivered only after all chunks arrived and the BLAKE3 hash matched. `file
-save` refuses to overwrite.
+save` refuses to overwrite an existing file (or anything at the target name, such as a symlink).
 
 ## Rooms and members
 
@@ -98,7 +108,10 @@ atch --json room leave ops                  # stop syncing locally (others still
 ```
 
 `<room>` is a room name or (a unique prefix of) its id. `<member>` is a display name or
-(a unique prefix of) the member id; ambiguous names fail with exit code 2 - use the id.
+(a unique prefix of) the member id. A full id always wins; otherwise a name or prefix must
+point at exactly one candidate, and anything ambiguous (two members named alike, or a name
+that is also a prefix of someone else's id) fails with exit code 2 - use the full id.
+Names that look like hex ids (8+ hex characters) are refused.
 Room states: `joining`, `joined`, `ejected` (you were removed), `left`.
 
 ## Daemon

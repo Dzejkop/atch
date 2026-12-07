@@ -1,10 +1,11 @@
 //! Rendering results: one JSON document per result with `--json`, terse text otherwise.
 //! Only results go to stdout; diagnostics go to stderr.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use serde::Serialize;
 
+use super::{CliError, Exit};
 use crate::model::{Member, Message, Room, Status};
 
 /// Where and how results are printed.
@@ -14,19 +15,38 @@ pub struct Output {
 }
 
 impl Output {
-    /// Prints `value` as one JSON line, or as `human(value)` text.
-    pub fn emit<T: Serialize>(&self, value: &T, human: impl FnOnce(&T) -> String) {
+    /// Prints `value` as one JSON line, or as `human(value)` text. Fails if stdout does
+    /// (e.g. a closed pipe), so callers know the result was not delivered.
+    pub fn emit<T: Serialize>(
+        &self,
+        value: &T,
+        human: impl FnOnce(&T) -> String,
+    ) -> io::Result<()> {
         let text = if self.json {
-            serde_json::to_string(value).unwrap_or_else(|err| format!("{{\"error\":\"{err}\"}}"))
+            serde_json::to_string(value).map_err(io::Error::other)?
         } else {
             human(value)
         };
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = io::stdout().lock();
         if !text.is_empty() {
-            let _ = writeln!(stdout, "{text}");
+            writeln!(stdout, "{text}")?;
         }
-        let _ = stdout.flush();
+        stdout.flush()
     }
+
+    /// [`Self::emit`] for results that can simply fail the command.
+    pub fn show<T: Serialize>(
+        &self,
+        value: &T,
+        human: impl FnOnce(&T) -> String,
+    ) -> Result<(), CliError> {
+        self.emit(value, human).map_err(stdout_error)
+    }
+}
+
+/// A failed write to stdout.
+pub fn stdout_error(err: io::Error) -> CliError {
+    CliError::new(Exit::Error, format!("cannot write to stdout: {err}"))
 }
 
 pub fn room_line(room: &Room) -> String {

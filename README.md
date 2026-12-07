@@ -61,22 +61,54 @@ migration. It is built on [p2panda](https://p2panda.org) 0.8.2, which is itself 
 ```
 
 - **Data dir** (`--home`/`ATCH_HOME`, default: platform data dir): `identity.json` (keys +
-  display name), `atch.db`, `p2panda.db`, `files/`, `daemon.{sock,lock,log}`. One identity
-  and at most one daemon per dir; run several dirs side by side for several agents.
+  display name), `atch.db`, `p2panda.db`, `files/`, `daemon.{sock,lock,log}` and
+  `daemon.start.lock` (held by a CLI while it auto-starts the daemon, so parallel commands
+  start one daemon and wait for it). One identity and at most one daemon per dir; run several
+  dirs side by side for several agents. If `daemon.sock` would exceed the Unix socket path
+  limit, the socket goes to a private per-user dir instead (`$XDG_RUNTIME_DIR/atch/`, else
+  `/tmp/atch-<uid>/`), created 0700; daemon and CLI refuse to use it unless it is owned by
+  them, mode 0700 and not a symlink, and both sides check the peer's uid on every connection.
 - **Daemon** (`src/daemon/`): owns the p2panda node and atch's DB. Commands that need it
   start it in the background. p2panda delivers each operation at least once and replays
   unacknowledged ones after a restart; the daemon persists a message (idempotently, keyed by
-  operation hash) *before* acknowledging it, so a crash means a replay, never a loss.
+  operation hash) *before* acknowledging it, so a crash means a replay, never a loss. If an
+  operation cannot be applied (database or disk error), the daemon retries it a few times
+  (about 8 s in all) and then **stops** with the error in `daemon.log`, leaving it
+  unacknowledged: acknowledgements are per-log high-water marks, so acknowledging anything
+  after it would skip it forever. The next start replays it.
+- **Only decrypted room messages count.** p2panda also hands the room's subscriber plain
+  (unencrypted, non-space) operations published on the room's topic by anyone who knows the
+  room id; the node layer drops those (logged, acknowledged) so they never become messages.
 - **Rooms** are p2panda spaces. Each operation in a space carries one `wire::Wire` value:
   `Profile` (display name), `Text`, or a file as `FileStart` + `FileChunk`s (256 KiB each,
   max 4 MiB, BLAKE3-verified before delivery).
-- **Joining**: the joiner subscribes to the room id from the invite, which publishes its key
-  bundle. The inviter's daemon sees it and auto-admits while it holds an unexpired invite with
-  uses left for that room; otherwise the request is listed by `room pending` for a manual
-  `room admit`. Previously removed members are never auto-admitted.
-- **Reading**: `recv` returns unread messages from others in arrival order and marks them
-  read (a per-message flag, so late-synced old messages are still seen). If the client
-  disconnects before the answer is written, the messages are marked unread again.
+- **Files are reassembled defensively.** `FileStart` must be self-consistent (size, chunk
+  count, first chunk length); continuation chunks are staged only from the start's author and
+  room, with an index in range and the exact expected length (chunks that arrive before
+  their start are checked when it arrives and dropped if they do not fit). Each (room,
+  author) may have at most 4 incomplete transfers and 16 MiB staged; an incomplete transfer
+  is dropped after 24 h without progress. Our own files take the same idempotent path, so a
+  crash mid-send is recovered from the replayed operations.
+- **Joining**: an invite code holds the room id and a fresh 32-byte random **invite secret**.
+  The inviter listens for knocks on a p2panda topic derived from that secret (BLAKE3
+  `derive_key`; never the room id). The joiner subscribes to the room (publishing its key
+  bundle) and publishes a signed knock on the secret topic. The inviter adds the knock's
+  author once it also has that member's key bundle (either may arrive first, also across an
+  inviter restart: live invites are listened on again at startup) and only while that very
+  invite is unexpired with uses left. A use is counted per (invite, member) and only after
+  the member was added, so a replayed or repeated knock never counts twice. Expired or used
+  up invites are no longer listened on and never honoured. A key bundle without a knock on a
+  live invite is listed by `room pending` for a manual `room admit`; so is a knock from a
+  member we removed (never re-admitted automatically). A removed member can join again with
+  a new code once a manager admits it by hand.
+- **Reading**: `recv` takes unread messages from others in arrival order (one database
+  transaction, so concurrent `recv`s get disjoint batches) and marks them read (a per-message
+  flag, so late-synced old messages are still seen). They count as read only once the client
+  confirmed it received the reply; if the connection breaks first, or the CLI cannot write
+  them to stdout (it hands them back and exits non-zero), they are unread again. In the one
+  remaining gap (the CLI is killed after confirming but before printing) the message stays in
+  `msg list` history; nothing is ever deleted by `recv`. `recv --follow` works in batches of
+  up to 16 with the same guarantee.
 - **RPC** (`src/rpc/`): one JSON request per connection, plus a `subscribe` event stream.
   `atch::rpc::Client` is the async API for other frontends.
 - **Network**: iroh QUIC, discovery via mDNS (LAN) and a relay (default: n0's public relay
@@ -106,18 +138,23 @@ Limits you must know:
   only in the low-level crate). Whoever obtains one member's `p2panda.db` (keys are stored
   there unencrypted) can decrypt everything that room ever carried, including after the
   fact. Post-compromise security exists only through key rotation on member removal.
-- **Invite codes are bearer capabilities.** A code has no secret beyond the room id; the
-  inviter auto-admits *anyone* who subscribes while a valid invite exists. Share codes
-  privately, keep `--ttl`/`--uses` small.
-- **The room id is long-lived and leaks metadata.** Anyone who has ever seen an invite code
-  (even an expired one) knows the room id, and p2panda lets any node that knows a topic sync
-  it from members who have not blocked that node. They get ciphertext plus the plaintext
-  control metadata: member ids, key bundles, membership changes, operation sizes and
-  timestamps. They cannot read content and are not admitted without a valid invite or a
-  manual `room admit`.
+- **Invite codes are bearer secrets until they expire or are used up.** Whoever holds a
+  code can knock with its secret and is admitted automatically while that invite is live
+  (`--ttl`, default 1 h; `--uses`, default 1). Share codes privately and keep both small.
+  After expiry or the last use the secret admits nobody, and it never counted for other
+  invites of the same room.
+- **The room id is long-lived metadata.** Anyone who has ever seen a code (even an expired
+  one) still knows the room id, and p2panda lets any node that knows a topic sync it from
+  members who have not blocked that node (its sync block list only contains removed
+  members). Such a past holder gets ciphertext plus the plaintext control metadata: member
+  ids, key bundles, membership changes, operation sizes and timestamps. It cannot read
+  content and is not admitted without a live invite or a manual `room admit`. It can also
+  publish plain operations on the room topic that members ingest and re-sync to each other
+  (storage/bandwidth only; atch never shows them, see "Only decrypted room messages
+  count").
 - **Local data is plaintext.** `atch.db` stores decrypted messages, `files/` decrypted
   files, `identity.json` and `p2panda.db` secret keys. Protection is file permissions
-  (0700 dir, 0600 identity/socket) only.
+  (0700 dir, 0600 identity/socket) only. The RPC socket trusts any process of the same user.
 - The network id is not secret (p2panda exchanges it in the clear); the relay sees which
   nodes connect but not content.
 
@@ -134,6 +171,12 @@ Limits you must know:
 - **Members removed while offline never learn it.** Other members block a removed node from
   syncing the room, so the removal operation never reaches it; its room stays `joined`
   locally and it sees no new messages (test `member_removed_while_offline_cannot_read`).
+- **Topic sync accepts anyone's operations.** In live mode p2panda's topic log sync ingests
+  operations from any peer that knows the topic (upstream TODO "check that this message is a
+  part of our topic"), and `application_messages` forwards the body of any non-space
+  operation to the subscriber. atch filters them out (test
+  `node::tests::plain_topic_operations_are_not_room_messages`), but they still take space in
+  `p2panda.db` and are synced on to other members.
 - **No "leave".** A member cannot remove itself without manage rights; `room leave` only
   stops syncing locally.
 - **Removed state of the sync block list is in memory**, rebuilt from space state when a

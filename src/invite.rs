@@ -1,23 +1,30 @@
 //! The pasteable invite code.
 //!
-//! An invite code carries everything a joiner needs to find the room: the room id, the
-//! inviter's room name, the node ids of the inviter (first) and a few other members to use
-//! as bootstrap peers, and the relay URLs they use. It carries **no secret**: admission is
-//! decided by the inviter's daemon, which auto-admits whoever subscribes to the room while it
-//! has an unexpired invite with uses left. Anyone holding the code during that window can get
-//! in, so the code is a bearer capability and must be shared privately.
+//! An invite code carries everything a joiner needs to find the room and to be admitted: the
+//! room id, a random per-invite **secret**, the inviter's room name, the node ids of the
+//! inviter (first) and a few other members to use as bootstrap peers, and the relay URLs they
+//! use.
+//!
+//! Admission is bound to the secret: the joiner publishes a signed *knock* on a topic derived
+//! from it ([`InviteSecret::id`]), and the inviter's daemon, which listens on that topic only
+//! while the invite is unexpired and has uses left, admits the knock's author. Only someone who
+//! holds the code can derive the topic, so the code is a bearer capability *until it expires or
+//! is used up*. The room id inside it stays useful metadata after that (see the README).
 //!
 //! Format: `atch1` followed by unpadded lowercase base32 of
 //!
 //! ```text
-//! room_id[32] | n_peers u8 | peer[32]* | name_len u8 | name | n_relays u8 | (len u16be | url)* | blake3(..)[0..4]
+//! room_id[32] | secret[32] | n_peers u8 | peer[32]* | name_len u8 | name | n_relays u8 |
+//! (len u16be | url)* | blake3(..)[0..4]
 //! ```
 //!
 //! The trailing 4-byte checksum catches truncated or mistyped codes.
 
+use std::fmt;
+
 use thiserror::Error;
 
-use crate::ids::{MemberId, RoomId};
+use crate::ids::{InviteId, MemberId, RoomId};
 
 /// Human-recognisable prefix; the digit is the format version.
 pub const PREFIX: &str = "atch1";
@@ -31,10 +38,44 @@ pub const MAX_PEERS: usize = 4;
 const MAX_RELAYS: usize = 4;
 const CHECKSUM_LEN: usize = 4;
 
+/// Domain separation for deriving the knock topic from a secret (BLAKE3 `derive_key`).
+const KNOCK_TOPIC_CONTEXT: &str = "atch 2026-12 invite knock topic v1";
+
+/// The random secret of one invite. Whoever knows it can knock (ask to be admitted).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InviteSecret([u8; 32]);
+
+impl InviteSecret {
+    /// A fresh secret from the OS random number generator.
+    pub fn generate() -> Result<Self, InviteError> {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(|err| InviteError::Random(err.to_string()))?;
+        Ok(Self(bytes))
+    }
+
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The invite's id, which is also the topic knocks are published on. It is derived only
+    /// from the secret (never from the room id), so knowing the room does not reveal it.
+    pub fn id(&self) -> InviteId {
+        InviteId::from_bytes(blake3::derive_key(KNOCK_TOPIC_CONTEXT, &self.0))
+    }
+}
+
+impl fmt::Debug for InviteSecret {
+    /// Never prints the secret itself.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InviteSecret(for {:?})", self.id())
+    }
+}
+
 /// Decoded invite contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteCode {
     pub room: RoomId,
+    pub secret: InviteSecret,
     /// The room's name on the inviter's side; used as the default local name.
     pub name: String,
     /// Inviter first, then other members, used as bootstrap peers.
@@ -43,7 +84,7 @@ pub struct InviteCode {
     pub relays: Vec<String>,
 }
 
-/// An invite code could not be decoded.
+/// An invite code could not be decoded (or a secret could not be generated).
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InviteError {
     #[error("not an atch invite code (expected the prefix `{PREFIX}`)")]
@@ -56,6 +97,8 @@ pub enum InviteError {
     Checksum,
     #[error("invite code field too long: {0}")]
     TooLong(&'static str),
+    #[error("cannot generate an invite secret: {0}")]
+    Random(String),
 }
 
 impl InviteCode {
@@ -71,8 +114,9 @@ impl InviteCode {
             return Err(InviteError::TooLong("relays"));
         }
 
-        let mut bytes = Vec::with_capacity(128);
+        let mut bytes = Vec::with_capacity(160);
         bytes.extend_from_slice(self.room.as_bytes());
+        bytes.extend_from_slice(&self.secret.0);
         bytes.push(self.peers.len() as u8);
         for peer in &self.peers {
             bytes.extend_from_slice(peer.as_bytes());
@@ -113,6 +157,7 @@ impl InviteCode {
 
         let mut reader = Reader(payload);
         let room = RoomId::from_bytes(reader.array()?);
+        let secret = InviteSecret(reader.array()?);
         let n_peers = reader.byte()? as usize;
         let peers = (0..n_peers)
             .map(|_| reader.array().map(MemberId::from_bytes))
@@ -132,6 +177,7 @@ impl InviteCode {
 
         Ok(Self {
             room,
+            secret,
             name,
             peers,
             relays,
@@ -171,6 +217,7 @@ mod tests {
     fn sample() -> InviteCode {
         InviteCode {
             room: RoomId::from_bytes([7; 32]),
+            secret: InviteSecret::from_bytes([5; 32]),
             name: "ops-room".into(),
             peers: vec![MemberId::from_bytes([1; 32]), MemberId::from_bytes([2; 32])],
             relays: vec!["https://euc1-1.relay.n0.iroh.link./".into()],
@@ -198,6 +245,20 @@ mod tests {
         };
         let code = invite.encode().unwrap();
         assert_eq!(InviteCode::decode(&code).unwrap(), invite);
+    }
+
+    #[test]
+    fn knock_topic_depends_only_on_the_secret() {
+        let a = InviteSecret::generate().unwrap();
+        let b = InviteSecret::generate().unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.id(), InviteSecret::from_bytes(a.0).id());
+        // Not the room id, not the raw secret.
+        let room = RoomId::from_bytes([5; 32]);
+        let secret = InviteSecret::from_bytes([5; 32]);
+        assert_ne!(secret.id().as_bytes(), room.as_bytes());
+        assert!(!format!("{secret:?}").contains(&"05".repeat(4)));
     }
 
     #[test]

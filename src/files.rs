@@ -5,6 +5,11 @@
 //! receiver stores chunks as they arrive and only delivers the message once every chunk is
 //! present and the BLAKE3 hash of the concatenation matches the hash announced in the first
 //! chunk, so a message never refers to a partial or corrupted file.
+//!
+//! Senders are untrusted room members, so the receiver checks every part on arrival (the
+//! announcement is consistent and within the size limit, each chunk has exactly the length its
+//! index implies) and bounds what it buffers per sender: at most [`MAX_PENDING_TRANSFERS`]
+//! unfinished files and [`MAX_PENDING_BYTES`] of chunks, dropped after [`INCOMPLETE_TTL_MS`].
 
 use thiserror::Error;
 
@@ -21,6 +26,21 @@ pub const CHUNK_SIZE: usize = 256 * 1024;
 /// edges"), so every byte sent makes all later operations in that room slower.
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
 
+/// Most chunks a file can have.
+pub const MAX_CHUNKS: u32 = MAX_FILE_SIZE.div_ceil(CHUNK_SIZE as u64) as u32;
+
+/// Unfinished files one sender may have buffered in one room.
+pub const MAX_PENDING_TRANSFERS: u32 = 4;
+
+/// Bytes of chunks one sender may have buffered in one room (enough for
+/// [`MAX_PENDING_TRANSFERS`] files of maximum size).
+pub const MAX_PENDING_BYTES: u64 = MAX_PENDING_TRANSFERS as u64 * MAX_FILE_SIZE;
+
+/// Unfinished files (and chunks whose start never arrived) are dropped this long after their
+/// last part arrived. A sender's log is synced in order, so a gap this long means the sender
+/// stopped mid-file or the parts were never meant to form a file.
+pub const INCOMPLETE_TTL_MS: u64 = 24 * 3600 * 1000;
+
 /// Longest file name kept, in bytes.
 const MAX_NAME_LEN: usize = 200;
 
@@ -35,6 +55,20 @@ pub enum FileError {
     Size { expected: u64, actual: u64 },
     #[error("file content does not match its announced BLAKE3 hash")]
     Hash,
+    #[error("file announces {chunks} chunks for {size} bytes")]
+    Inconsistent { size: u64, chunks: u32 },
+    #[error("chunk {index} has {len} bytes, expected {expected:?}")]
+    BadChunk {
+        index: u32,
+        len: usize,
+        /// The length the index implies, if the index is valid at all.
+        expected: Option<usize>,
+    },
+}
+
+/// Number of chunks a file of `size` bytes is split into.
+pub fn chunk_count(size: u64) -> u64 {
+    size.div_ceil(CHUNK_SIZE as u64).max(1)
 }
 
 /// Checks the size limit and splits `data` into chunks (an empty file yields one empty chunk).
@@ -57,13 +91,64 @@ pub struct Announced {
     pub blake3: [u8; 32],
 }
 
+impl Announced {
+    /// Checks the size limit and that the chunk count matches the size.
+    pub fn check(&self) -> Result<(), FileError> {
+        if self.size > MAX_FILE_SIZE {
+            return Err(FileError::TooLarge { size: self.size });
+        }
+        if u64::from(self.chunks) != chunk_count(self.size) {
+            return Err(FileError::Inconsistent {
+                size: self.size,
+                chunks: self.chunks,
+            });
+        }
+        Ok(())
+    }
+
+    /// The exact length of chunk `index`, or `None` if the file has no such chunk.
+    pub fn chunk_len(&self, index: u32) -> Option<usize> {
+        if index >= self.chunks {
+            return None;
+        }
+        let start = u64::from(index) * CHUNK_SIZE as u64;
+        let len = self.size.saturating_sub(start).min(CHUNK_SIZE as u64);
+        usize::try_from(len).ok()
+    }
+
+    /// Checks that chunk `index` exists and has exactly the length it must have.
+    pub fn check_chunk(&self, index: u32, len: usize) -> Result<(), FileError> {
+        let expected = self.chunk_len(index);
+        if expected == Some(len) {
+            Ok(())
+        } else {
+            Err(FileError::BadChunk {
+                index,
+                len,
+                expected,
+            })
+        }
+    }
+}
+
+/// Checks a continuation chunk (sent as its own operation) before its file's start is known:
+/// index 0 travels inside the start, so continuations have an index of at least 1, below
+/// [`MAX_CHUNKS`], and are never empty or longer than [`CHUNK_SIZE`].
+pub fn check_continuation(index: u32, len: usize) -> Result<(), FileError> {
+    if (1..MAX_CHUNKS).contains(&index) && (1..=CHUNK_SIZE).contains(&len) {
+        Ok(())
+    } else {
+        Err(FileError::BadChunk {
+            index,
+            len,
+            expected: None,
+        })
+    }
+}
+
 /// Concatenates chunks (ordered by index) and verifies them against the announcement.
 pub fn assemble(announced: &Announced, chunks: Vec<Vec<u8>>) -> Result<Vec<u8>, FileError> {
-    if announced.size > MAX_FILE_SIZE {
-        return Err(FileError::TooLarge {
-            size: announced.size,
-        });
-    }
+    announced.check()?;
     if chunks.len() != announced.chunks as usize {
         return Err(FileError::ChunkCount {
             expected: announced.chunks,
@@ -164,6 +249,51 @@ mod tests {
             assemble(&announced, short),
             Err(FileError::Size { .. })
         ));
+    }
+
+    #[test]
+    fn announcements_must_be_consistent_and_within_limits() {
+        let data = vec![1u8; CHUNK_SIZE * 2 + 1];
+        assert_eq!(announce(&data).check(), Ok(()));
+        assert_eq!(announce(&[]).check(), Ok(()));
+        let lying = Announced {
+            chunks: 2,
+            ..announce(&data)
+        };
+        assert!(matches!(lying.check(), Err(FileError::Inconsistent { .. })));
+        let huge = Announced {
+            size: MAX_FILE_SIZE + 1,
+            chunks: MAX_CHUNKS + 1,
+            blake3: [0; 32],
+        };
+        assert!(matches!(huge.check(), Err(FileError::TooLarge { .. })));
+        assert_eq!(MAX_CHUNKS, 16);
+    }
+
+    #[test]
+    fn chunks_must_have_the_exact_length_of_their_index() {
+        let announced = announce(&vec![1u8; CHUNK_SIZE * 2 + 1]);
+        assert_eq!(announced.check_chunk(0, CHUNK_SIZE), Ok(()));
+        assert_eq!(announced.check_chunk(2, 1), Ok(()));
+        assert!(
+            announced.check_chunk(2, 2).is_err(),
+            "longer than announced"
+        );
+        assert!(
+            announced.check_chunk(1, 1).is_err(),
+            "middle chunks are full"
+        );
+        assert!(
+            announced.check_chunk(3, 1).is_err(),
+            "beyond the last chunk"
+        );
+        assert_eq!(announce(&[]).check_chunk(0, 0), Ok(()));
+
+        assert_eq!(check_continuation(1, CHUNK_SIZE), Ok(()));
+        assert!(check_continuation(0, 10).is_err(), "index 0 is the start");
+        assert!(check_continuation(MAX_CHUNKS, 10).is_err());
+        assert!(check_continuation(1, 0).is_err());
+        assert!(check_continuation(1, CHUNK_SIZE + 1).is_err());
     }
 
     #[test]

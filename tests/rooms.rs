@@ -282,3 +282,70 @@ async fn pending_join_requests_need_manual_admit() {
             .contains(&"welcome carol".to_owned())
     );
 }
+
+/// A removed member can come back: joining with a new code knocks, the manager sees a join
+/// request (removed members are never re-admitted automatically) and admits it by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn ejected_member_rejoins_after_manual_admit() {
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
+    let code = alice.create_room("ops").await;
+    bob.join(&code).await;
+    let bob_id = bob.id().await;
+
+    let mut bob_events = bob.client().subscribe().await.unwrap();
+    alice.ok(&["room", "remove", "ops", &bob_id]).await;
+    wait_event(&mut bob_events, |e| matches!(e, Event::RoomEjected { .. })).await;
+    assert_eq!(bob.room_state("ops").await, "ejected");
+
+    let fresh = alice.invite("ops", &[]).await;
+    let mut alice_events = alice.client().subscribe().await.unwrap();
+    let (joined, ()) = tokio::join!(bob.join(&fresh), async {
+        wait_event(
+            &mut alice_events,
+            |e| matches!(e, Event::JoinRequest { member, .. } if member.to_hex() == bob_id),
+        )
+        .await;
+        alice.ok(&["room", "admit", "ops", &bob_id]).await;
+    });
+    assert_eq!(joined["state"], "joined");
+    alice.send("ops", "welcome back").await;
+    assert!(
+        bob.recv_until(&["welcome back"])
+            .await
+            .contains(&"welcome back".to_owned())
+    );
+}
+
+/// Two `room join`s with the same code at once (e.g. an agent retrying) both end up joined.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_joins_of_one_code_both_succeed() {
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    let bob = Peer::new(&net, "bob").await;
+    let code = alice.create_room("ops").await;
+    let (first, second) = tokio::join!(bob.join(&code), bob.join(&code));
+    assert_eq!(first["state"], "joined");
+    assert_eq!(second["state"], "joined");
+    alice.send("ops", "hi").await;
+    assert_eq!(bob.recv_until(&["hi"]).await, ["hi"]);
+}
+
+/// Several commands starting the daemon at once all get through: one starts it, the others
+/// wait for it instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_commands_share_one_auto_started_daemon() {
+    let net = network();
+    let alice = Peer::new(&net, "alice").await;
+    alice.stop().await;
+    let outputs = futures::future::join_all((0..6).map(|_| alice.run(&["room", "list"]))).await;
+    for output in outputs {
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

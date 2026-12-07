@@ -1,8 +1,11 @@
 //! Turning node events into database state.
 //!
 //! Every handler is idempotent: p2panda replays unacknowledged operations after a restart
-//! and may deliver an operation more than once. A message is acknowledged only after it was
-//! persisted, so a crash in between means a replay, never a loss.
+//! and may deliver an operation more than once. An operation is acknowledged only after it was
+//! applied (see [`super::Daemon::process_node_events`]), so a crash in between means a replay,
+//! never a loss. Handlers return an error only for failures that must stop the daemon (the
+//! database or the file store); network-side failures (publishing, admitting) are logged and
+//! retried by later events.
 
 use std::io;
 
@@ -10,15 +13,14 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use super::{Daemon, DaemonError};
-use crate::files::{self, Announced};
 use crate::ids::{MemberId, MessageId, RoomId};
-use crate::model::{Access, Event, FileInfo, MemberState, RoomRef, RoomState, clean_name};
-use crate::node::{NodeError, NodeEvent};
+use crate::model::{Access, Event, MemberState, RoomRef, RoomState, clean_name};
+use crate::node::{Ack, NodeError, NodeEvent};
 use crate::rpc::{ErrorKind, RpcError};
-use crate::store::{IncomingFile, NewMessage, StoreError, now_ms};
+use crate::store::{NewMessage, StoreError, now_ms};
 use crate::wire::Wire;
 
-/// Failures while applying a node event (logged; the event is then not acknowledged).
+/// Failures while applying a node event or announcing our name.
 #[derive(Debug, Error)]
 pub(super) enum EventError {
     #[error(transparent)]
@@ -39,45 +41,68 @@ impl From<EventError> for RpcError {
     }
 }
 
+/// The acknowledgement of an event that carries one, once it has been applied.
+pub(super) fn into_ack(event: NodeEvent) -> Option<Ack> {
+    match event {
+        NodeEvent::Message { ack, .. } | NodeEvent::Knock { ack, .. } => Some(ack),
+        NodeEvent::KeyBundle { .. }
+        | NodeEvent::Joined { .. }
+        | NodeEvent::Members { .. }
+        | NodeEvent::Ejected { .. }
+        | NodeEvent::Synced { .. } => None,
+    }
+}
+
 impl Daemon {
-    /// Re-subscribes to every room we are in or waiting to join.
+    /// Re-subscribes to every room we are in or waiting to join, and knocks again on the
+    /// invites of rooms we are joining.
     pub(super) async fn open_rooms(&self) -> Result<(), DaemonError> {
         let rows = self.store.room_rows().await?;
         for row in rows.into_iter().filter(|row| row.state.is_active()) {
             self.node.open_room(row.id).await?;
+            if row.state == RoomState::Joining
+                && let Some(invite) = row.join_invite
+                && let Err(err) = self.node.knock(invite, row.id).await
+            {
+                warn!(room = %row.id.short(), "cannot knock again: {err}");
+            }
         }
         Ok(())
     }
 
-    pub(super) async fn handle_node_event(&self, event: NodeEvent) {
-        let result = match event {
+    /// Applies one event to the database (and, for admission, to the node). Safe to repeat.
+    pub(super) async fn apply(&self, event: &NodeEvent) -> Result<(), EventError> {
+        match event {
             NodeEvent::Message {
                 room,
                 id,
                 author,
                 sent_at_ms,
                 wire,
-                ack,
-            } => match self.on_message(room, id, author, sent_at_ms, wire).await {
-                Ok(()) => ack.ack().await.map_err(EventError::from),
-                Err(err) => Err(err),
-            },
-            NodeEvent::KeyBundle { room, member } => self.on_join_request(room, member).await,
-            NodeEvent::Joined { room } => self.on_joined(room).await,
-            NodeEvent::Members { room, members } => self.on_members(room, &members).await,
-            NodeEvent::Ejected { room } => self.on_ejected(room).await,
+                ..
+            } => {
+                self.on_message(*room, *id, *author, *sent_at_ms, wire)
+                    .await
+            }
+            NodeEvent::KeyBundle { room, member } => self.on_key_bundle(*room, *member).await,
+            NodeEvent::Knock {
+                invite,
+                member,
+                room,
+                ..
+            } => self.on_knock(*invite, *member, *room).await,
+            NodeEvent::Joined { room } => self.on_joined(*room).await,
+            NodeEvent::Members { room, members } => self.on_members(*room, members).await,
+            NodeEvent::Ejected { room } => self.on_ejected(*room).await,
             NodeEvent::Synced { peer, .. } => {
                 let mut sync = self
                     .sync
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                sync.peers.insert(peer);
+                sync.peers.insert(*peer);
                 sync.last_ms = Some(now_ms());
                 Ok(())
             }
-        };
-        if let Err(err) = result {
-            warn!("failed to apply node event: {err}");
         }
     }
 
@@ -98,12 +123,11 @@ impl Daemon {
         id: MessageId,
         author: MemberId,
         sent_at_ms: u64,
-        wire: Wire,
+        wire: &Wire,
     ) -> Result<(), EventError> {
-        let mine = author == self.me();
         match wire {
             Wire::Profile { name } => {
-                if let Some(name) = clean_name(&name) {
+                if let Some(name) = clean_name(name) {
                     self.store.set_member_name(room, author, &name).await?;
                     self.publish_event(Event::MembersChanged {
                         room: self.room_ref(room).await?,
@@ -116,15 +140,15 @@ impl Daemon {
                     room,
                     author,
                     sent_at_ms,
-                    text: Some(body),
+                    text: Some(body.clone()),
                     file: None,
                 };
                 if let Some(message) = self.store.insert_message(&new).await? {
                     self.publish_event(Event::Message { message });
                 }
             }
-            // Our own file operations echo back; `send` already stored the file.
-            Wire::FileStart { .. } | Wire::FileChunk { .. } if mine => {}
+            // Our own file operations go through the same path: what `send` already stored is
+            // stored again idempotently, and what it did not (crash) is recovered from here.
             Wire::FileStart {
                 name,
                 size,
@@ -133,104 +157,46 @@ impl Daemon {
                 caption,
                 data,
             } => {
-                let file = IncomingFile {
+                let start = super::files::Start {
                     id,
                     room,
                     author,
                     sent_at_ms,
-                    name: files::sanitize_name(&name),
-                    announced: Announced {
-                        size,
-                        chunks,
-                        blake3: blake3.into_array(),
-                    },
-                    caption,
+                    name,
+                    size: *size,
+                    chunks: *chunks,
+                    blake3: blake3.into_array(),
+                    caption: caption.as_deref(),
+                    data,
                 };
-                self.store.insert_incoming_file(&file).await?;
-                self.store.insert_chunk(id, 0, &data).await?;
-                self.complete_file(id).await?;
+                self.on_file_start(&start).await?;
             }
             Wire::FileChunk { file, index, data } => {
                 let file = MessageId::from_bytes(file.into_array());
-                if let Some(meta) = self.store.incoming_file(file).await? {
-                    // Only the file's author may contribute chunks, within the announced range.
-                    if meta.author != author || index >= meta.announced.chunks {
-                        warn!(file = %file.short(), "ignoring foreign or out-of-range chunk");
-                        return Ok(());
-                    }
-                }
-                self.store.insert_chunk(file, index, &data).await?;
-                self.complete_file(file).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Delivers a file once all chunks are present and verified; drops it if verification
-    /// fails.
-    async fn complete_file(&self, id: MessageId) -> Result<(), EventError> {
-        let Some(meta) = self.store.incoming_file(id).await? else {
-            return Ok(());
-        };
-        if self.store.chunk_count(id).await? < meta.announced.chunks {
-            return Ok(());
-        }
-        let chunks = self.store.chunks(id).await?;
-        match files::assemble(&meta.announced, chunks) {
-            Ok(data) => {
-                write_file(&self.home.files_dir().join(id.to_hex()), &data).await?;
-                let new = NewMessage {
-                    id,
-                    room: meta.room,
-                    author: meta.author,
-                    sent_at_ms: meta.sent_at_ms,
-                    text: meta.caption,
-                    file: Some(FileInfo {
-                        name: meta.name,
-                        size: meta.announced.size,
-                        blake3: data_encoding::HEXLOWER.encode(&meta.announced.blake3),
-                    }),
-                };
-                if let Some(message) = self.store.insert_message(&new).await? {
-                    self.publish_event(Event::Message { message });
-                }
-            }
-            Err(err) => warn!(file = %id.short(), "dropping invalid file: {err}"),
-        }
-        self.store.delete_incoming(id).await?;
-        Ok(())
-    }
-
-    /// A key bundle arrived: admit the sender if an invite allows it, else list it as pending.
-    async fn on_join_request(&self, room: RoomId, member: MemberId) -> Result<(), EventError> {
-        if member == self.me() || !self.can_manage(room).await? {
-            return Ok(());
-        }
-        match self.store.note_join_request(room, member).await? {
-            Some(MemberState::Member) => {}
-            Some(MemberState::Removed) => {
-                info!(room = %room.short(), member = %member.short(),
-                    "removed member asked to rejoin; not auto-admitting (use `room admit`)");
-            }
-            previous @ (None | Some(MemberState::Pending)) => {
-                if self.store.consume_invite(room, now_ms()).await? {
-                    self.node.add_member(room, member).await?;
-                    info!(room = %room.short(), member = %member.short(), "auto-admitted");
-                } else if previous.is_none() {
-                    self.publish_event(Event::JoinRequest {
-                        room: self.room_ref(room).await?,
-                        member,
-                    });
-                }
+                self.on_file_chunk(room, author, file, *index, data).await?;
             }
         }
         Ok(())
     }
 
     async fn on_joined(&self, room: RoomId) -> Result<(), EventError> {
+        let _lifecycle = self.lifecycle.lock().await;
         let Some(row) = self.store.room(room).await? else {
             return Ok(());
         };
+        if !row.state.is_active() {
+            // Left or ejected meanwhile; a late event of an earlier subscription.
+            return Ok(());
+        }
+        // Announce first, so that by the time `room join` returns, our name is on its way.
+        if row.announced_name.as_deref() != Some(self.identity().name())
+            && let Err(err) = self.announce(room).await
+        {
+            match err {
+                EventError::Node(err) => warn!(room = %room.short(), "cannot announce name: {err}"),
+                other => return Err(other),
+            }
+        }
         if row.state == RoomState::Joining {
             self.store.set_room_state(room, RoomState::Joined).await?;
             self.publish_event(Event::RoomJoined {
@@ -240,9 +206,12 @@ impl Daemon {
                 },
             });
         }
-        if row.state.is_active() && row.announced_name.as_deref() != Some(self.identity().name()) {
-            self.announce(room).await?;
+        if let Some(invite) = row.join_invite {
+            self.node.stop_knocking(invite).await;
+            self.store.set_join_invite(room, None).await?;
         }
+        // The room's handle is ready now: admit knockers that were waiting for it.
+        self.admit_waiting(room, None).await?;
         Ok(())
     }
 
@@ -259,7 +228,16 @@ impl Daemon {
     }
 
     async fn on_ejected(&self, room: RoomId) -> Result<(), EventError> {
-        self.node.close_room(room);
+        let _lifecycle = self.lifecycle.lock().await;
+        let joined = self
+            .store
+            .room(room)
+            .await?
+            .is_some_and(|row| row.state == RoomState::Joined);
+        if !joined {
+            return Ok(());
+        }
+        self.node.close_room(room).await;
         self.store.set_room_state(room, RoomState::Ejected).await?;
         info!(room = %room.short(), "we were removed from the room");
         self.publish_event(Event::RoomEjected {
@@ -275,7 +253,7 @@ impl Daemon {
             .any(|m| m.me && m.access == Some(Access::Manage)))
     }
 
-    async fn room_ref(&self, room: RoomId) -> Result<RoomRef, StoreError> {
+    pub(super) async fn room_ref(&self, room: RoomId) -> Result<RoomRef, StoreError> {
         let name = self
             .store
             .room(room)
@@ -284,11 +262,4 @@ impl Daemon {
             .unwrap_or_else(|| room.short());
         Ok(RoomRef { id: room, name })
     }
-}
-
-/// Writes via a temporary file so a crash never leaves a truncated file behind.
-pub(super) async fn write_file(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("part");
-    tokio::fs::write(&tmp, data).await?;
-    tokio::fs::rename(&tmp, path).await
 }

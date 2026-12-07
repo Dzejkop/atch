@@ -4,13 +4,23 @@
 //! Exactly one daemon runs per data dir, enforced with an exclusive lock on `daemon.lock`
 //! (released by the OS even if the process dies). Work is split into:
 //!
-//! - `events`: turns [`NodeEvent`]s into database state (then acks them), auto-admits
-//!   invited joiners, reassembles files, and fans out [`Event`]s to subscribers;
+//! - `events`: turns [`NodeEvent`]s into database state (then acks them) and handles room
+//!   lifecycle events;
+//! - `admission`: invites, knocks and key bundles: who gets added to our rooms;
+//! - `files`: reassembling files from their parts;
 //! - `handlers`: answers RPC requests;
-//! - this module: startup, the socket server and connection handling.
+//! - this module: startup, the socket server, connection handling and the event loop.
+//!
+//! Node events are applied strictly one at a time. If applying one keeps failing (the database
+//! is unwritable, the disk is full), the daemon stops instead of skipping it: p2panda's
+//! acknowledgement is a per-author high-water mark, so acknowledging a later operation of the
+//! same author would make the failed one unrecoverable. Unacknowledged operations are replayed
+//! on the next start.
 
+mod admission;
 mod errors;
 mod events;
+mod files;
 mod handlers;
 
 use std::collections::HashSet;
@@ -18,23 +28,35 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, oneshot, watch};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::home::{Home, HomeError};
 use crate::ids::MemberId;
 use crate::model::Event;
 use crate::node::{Identity, IdentityError, NetworkConfig, Node, NodeError, NodeEvent};
-use crate::rpc::{ErrorKind, Request, Response, RpcError};
+use crate::rpc::{self, ErrorKind, Request, Response, RpcError};
 use crate::store::{Store, StoreError};
 
-/// Reasons the daemon could not start.
+/// Delays between attempts to apply a node event; after the last one the daemon stops.
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+/// How often expired invites stop being listened on and stale partial files are dropped.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Reasons the daemon could not start, or had to stop.
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("no identity in {0}; run `atch init` first")]
@@ -54,6 +76,8 @@ pub enum DaemonError {
         context: &'static str,
         source: io::Error,
     },
+    #[error("stopped: {0} (the operation is replayed on the next start)")]
+    Fatal(String),
 }
 
 /// Shared daemon state.
@@ -66,6 +90,11 @@ struct Daemon {
     /// Fan-out of [`Event`]s to subscribers and internal waiters (`recv`, `room join`).
     events: broadcast::Sender<Event>,
     shutdown: watch::Sender<bool>,
+    /// Why the daemon stopped on its own, if it did.
+    fatal: Mutex<Option<String>>,
+    /// Serializes room lifecycle transitions (join, leave, admission, ejection), so the
+    /// database state and the node's subscriptions change together.
+    lifecycle: tokio::sync::Mutex<()>,
     sync: Mutex<SyncStats>,
 }
 
@@ -75,7 +104,8 @@ struct SyncStats {
     last_ms: Option<u64>,
 }
 
-/// Runs the daemon in the foreground until it is asked to stop (RPC, SIGTERM or Ctrl-C).
+/// Runs the daemon in the foreground until it is asked to stop (RPC, SIGTERM or Ctrl-C) or
+/// cannot continue safely.
 pub async fn run(home: Home, network: NetworkConfig) -> Result<(), DaemonError> {
     home.ensure()?;
     let _lock = lock(&home)?;
@@ -96,17 +126,32 @@ pub async fn run(home: Home, network: NetworkConfig) -> Result<(), DaemonError> 
         identity: Mutex::new(identity),
         events,
         shutdown,
+        fatal: Mutex::new(None),
+        lifecycle: tokio::sync::Mutex::new(()),
         sync: Mutex::new(SyncStats::default()),
     });
 
     let processor = tokio::spawn(daemon.clone().process_node_events(node_events));
     daemon.open_rooms().await?;
+    daemon.listen_for_live_invites().await?;
+    let maintenance = tokio::spawn(daemon.clone().maintenance());
     daemon.serve(listener).await;
 
     processor.abort();
+    maintenance.abort();
     let _ = fs::remove_file(home.socket());
-    info!("daemon stopped");
-    Ok(())
+    let fatal = daemon
+        .fatal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    match fatal {
+        Some(reason) => Err(DaemonError::Fatal(reason)),
+        None => {
+            info!("daemon stopped");
+            Ok(())
+        }
+    }
 }
 
 /// Takes the per-data-dir lock; held for the daemon's lifetime.
@@ -132,9 +177,11 @@ fn lock(home: &Home) -> Result<File, DaemonError> {
     }
 }
 
-/// Binds the socket with owner-only permissions. A leftover socket file is stale (we hold
-/// the lock), so it is replaced.
+/// Binds the socket with owner-only permissions (in a verified private directory if it lives
+/// outside the data dir). A leftover socket file is stale (we hold the lock), so it is
+/// replaced.
 fn bind(home: &Home) -> Result<UnixListener, DaemonError> {
+    home.prepare_socket_dir()?;
     let path = home.socket();
     let _ = fs::remove_file(&path);
     let io_err = |context| move |source| DaemonError::Io { context, source };
@@ -150,9 +197,7 @@ impl Daemon {
     }
 
     fn identity(&self) -> std::sync::MutexGuard<'_, Identity> {
-        self.identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.identity.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn serve(self: &Arc<Self>, listener: UnixListener) {
@@ -162,9 +207,12 @@ impl Daemon {
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        tokio::spawn(self.clone().connection(stream));
-                    }
+                    Ok((stream, _)) => match rpc::check_peer(&stream) {
+                        Ok(()) => {
+                            tokio::spawn(self.clone().connection(stream));
+                        }
+                        Err(err) => warn!("refusing connection: {err}"),
+                    },
                     Err(err) => warn!("accept failed: {err}"),
                 },
                 _ = stop.changed() => break,
@@ -184,11 +232,12 @@ impl Daemon {
         let Ok(Some(line)) = lines.next_line().await else {
             return;
         };
-        // Anything after the request line (normally EOF) means the client hung up.
-        let (gone_tx, mut gone) = oneshot::channel();
+        // The next line from the client: nothing is expected before our answer (so anything,
+        // normally EOF, means the client hung up), and after a `recv` answer it confirms
+        // receipt.
+        let (next_tx, mut next) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = lines.next_line().await;
-            let _ = gone_tx.send(());
+            let _ = next_tx.send(lines.next_line().await.ok().flatten());
         });
 
         let request: Request = match serde_json::from_str(&line) {
@@ -202,7 +251,7 @@ impl Daemon {
         };
 
         match request {
-            Request::Subscribe => self.stream_events(write, gone).await,
+            Request::Subscribe => self.stream_events(write, next).await,
             Request::Shutdown => {
                 // Answer first: the process exits soon after the signal.
                 let _ = write_line(&mut write, &Response::Ok(serde_json::Value::Null)).await;
@@ -213,17 +262,21 @@ impl Daemon {
                 wait,
                 timeout_ms,
                 peek,
+                limit,
             } => {
                 let result = self
-                    .recv(room.as_deref(), wait, timeout_ms, peek, &mut gone)
+                    .recv(room.as_deref(), wait, timeout_ms, peek, limit, &mut next)
                     .await;
                 let claimed: Vec<_> = match (&result, peek) {
                     (Ok(messages), false) => messages.iter().map(|m| m.id).collect(),
                     _ => Vec::new(),
                 };
-                let response = to_response(result);
-                if write_line(&mut write, &response).await.is_err() && !claimed.is_empty() {
-                    // The client vanished after we marked messages read: keep them unread.
+                let delivered = write_line(&mut write, &to_response(result)).await.is_ok()
+                    && (claimed.is_empty()
+                        || matches!(next.await, Ok(Some(ack)) if ack == rpc::RECV_ACK));
+                if !delivered && !claimed.is_empty() {
+                    // The client did not confirm receipt (write failed, it hung up or died):
+                    // the messages stay unread.
                     if let Err(err) = self.store.mark_unread(&claimed).await {
                         warn!("could not restore unread messages: {err}");
                     }
@@ -236,7 +289,11 @@ impl Daemon {
         }
     }
 
-    async fn stream_events(&self, mut write: OwnedWriteHalf, mut gone: oneshot::Receiver<()>) {
+    async fn stream_events(
+        &self,
+        mut write: OwnedWriteHalf,
+        mut gone: oneshot::Receiver<Option<String>>,
+    ) {
         let mut events = self.events.subscribe();
         if write_line(&mut write, &Response::Ok(serde_json::Value::Null))
             .await
@@ -263,19 +320,72 @@ impl Daemon {
         }
     }
 
-    /// Feeds node events into the database, one at a time, in arrival order.
+    /// Feeds node events into the database, one at a time, in arrival order. Stops the daemon
+    /// if one cannot be applied (see the module docs).
     async fn process_node_events(
         self: Arc<Self>,
         mut node_events: tokio::sync::mpsc::UnboundedReceiver<NodeEvent>,
     ) {
         while let Some(event) = node_events.recv().await {
-            self.handle_node_event(event).await;
+            if let Err(err) = retry(&RETRY_DELAYS, || self.apply(&event)).await {
+                self.fail(format!("cannot apply a node event: {err}"));
+                return;
+            }
+            if let Some(ack) = events::into_ack(event)
+                && let Err(err) = ack.ack().await
+            {
+                // Not fatal: an unacknowledged operation is merely replayed.
+                warn!("ack failed: {err}");
+            }
         }
+    }
+
+    /// Periodic housekeeping: stop listening on invites that expired, drop stale partial files.
+    async fn maintenance(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+        loop {
+            tick.tick().await;
+            if let Err(err) = self.stop_listening_on_dead_invites().await {
+                warn!("invite maintenance failed: {err}");
+            }
+            if let Err(err) = self.expire_incomplete_files().await {
+                warn!("file maintenance failed: {err}");
+            }
+        }
+    }
+
+    /// Records why the daemon has to stop and stops it.
+    fn fail(&self, reason: String) {
+        error!("{reason}; stopping the daemon");
+        *self.fatal.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+        let _ = self.shutdown.send(true);
     }
 
     fn publish_event(&self, event: Event) {
         // No receivers is fine: nobody is subscribed or waiting.
         let _ = self.events.send(event);
+    }
+}
+
+/// Runs `op` until it succeeds, waiting `delays[i]` after the i-th failure; returns the last
+/// error once the delays are used up.
+async fn retry<T, E, F>(delays: &[Duration], mut op: impl FnMut() -> F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: Future<Output = Result<T, E>>,
+{
+    let mut delays = delays.iter();
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) => match delays.next() {
+                Some(delay) => {
+                    warn!("attempt failed, retrying in {delay:?}: {err}");
+                    tokio::time::sleep(*delay).await;
+                }
+                None => return Err(err),
+            },
+        }
     }
 }
 
@@ -293,4 +403,43 @@ async fn write_line<T: serde::Serialize>(write: &mut OwnedWriteHalf, value: &T) 
     let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
     line.push(b'\n');
     write.write_all(&line).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_gives_up_after_the_last_delay() {
+        let attempts = AtomicU32::new(0);
+        let delays = [Duration::from_millis(1); 3];
+        let result: Result<(), String> = retry(&delays, || async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err("disk full".to_owned())
+        })
+        .await;
+        assert_eq!(result, Err("disk full".to_owned()));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            4,
+            "first try plus one per delay"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_stops_at_the_first_success() {
+        let attempts = AtomicU32::new(0);
+        let delays = [Duration::from_millis(1); 3];
+        let result: Result<u32, String> = retry(&delays, || async {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("busy".to_owned()),
+                n => Ok(n),
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(1));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
 }

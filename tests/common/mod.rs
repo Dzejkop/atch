@@ -157,6 +157,53 @@ impl Peer {
         got
     }
 
+    /// Runs a command whose stdout is a pipe that nobody reads (already closed).
+    pub async fn run_with_closed_stdout(&self, args: &[&str]) -> Output {
+        let mut child = self
+            .command(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        child.wait_with_output().await.unwrap()
+    }
+
+    /// Mints an invite for `room` (extra flags like `--uses 2`) and returns its code.
+    pub async fn invite(&self, room: &str, flags: &[&str]) -> String {
+        let mut args = vec!["room", "invite", room];
+        args.extend_from_slice(flags);
+        self.ok(&args).await["code"].as_str().unwrap().to_owned()
+    }
+
+    /// Ids of `room`'s members in the given listing (`members` or `pending`).
+    pub async fn member_ids(&self, listing: &str, room: &str) -> Vec<String> {
+        self.ok(&["room", listing, room])
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Waits until `member` shows up in `room`'s `listing` (`members` or `pending`).
+    pub async fn wait_listed(&self, listing: &str, room: &str, member: &str) {
+        let deadline = Instant::now() + NET_TIMEOUT;
+        while !self
+            .member_ids(listing, room)
+            .await
+            .iter()
+            .any(|id| id == member)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{member} never listed in `room {listing}`"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// Creates a room and returns its invite code.
     pub async fn create_room(&self, name: &str) -> String {
         let created = self.ok(&["room", "create", name]).await;

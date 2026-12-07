@@ -11,9 +11,14 @@ use crate::ids::{MemberId, MessageId, RoomId};
 /// Longest room or display name, in characters.
 pub const MAX_NAME_CHARS: usize = 48;
 
+/// Names this long or longer that consist only of hex digits are refused: they could pass for
+/// (a prefix of) someone else's id.
+pub const MIN_ID_LIKE_CHARS: usize = 8;
+
 /// Normalises a room or display name: trimmed, control characters removed, at most
-/// [`MAX_NAME_CHARS`]. Returns `None` if nothing usable is left. Display names come from
-/// untrusted peers, so this also keeps them from breaking line-oriented output.
+/// [`MAX_NAME_CHARS`]. Returns `None` if nothing usable is left or if the result looks like a
+/// hex id (see [`MIN_ID_LIKE_CHARS`]). Display names come from untrusted peers, so this also
+/// keeps them from breaking line-oriented output or impersonating ids in targets.
 pub fn clean_name(name: &str) -> Option<String> {
     let cleaned: String = name
         .chars()
@@ -21,7 +26,9 @@ pub fn clean_name(name: &str) -> Option<String> {
         .take(MAX_NAME_CHARS)
         .collect();
     let cleaned = cleaned.trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    let id_like =
+        cleaned.len() >= MIN_ID_LIKE_CHARS && cleaned.chars().all(|c| c.is_ascii_hexdigit());
+    (!cleaned.is_empty() && !id_like).then(|| cleaned.to_owned())
 }
 
 /// Lifecycle of a room from this node's point of view.
@@ -281,6 +288,20 @@ mod tests {
         assert_eq!(clean_name("a\nb\u{1b}[31m").as_deref(), Some("ab[31m"));
         assert_eq!(clean_name(" \t "), None);
         assert_eq!(clean_name(&"x".repeat(100)).unwrap().len(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn id_like_names_are_refused() {
+        assert_eq!(clean_name("deadbeef"), None);
+        assert_eq!(clean_name(" DEADBEEF01 "), None);
+        assert_eq!(clean_name(&"ab".repeat(32)), None);
+        assert_eq!(
+            clean_name("deadbee").as_deref(),
+            Some("deadbee"),
+            "too short to matter"
+        );
+        assert_eq!(clean_name("deadbeef-bot").as_deref(), Some("deadbeef-bot"));
+        assert_eq!(clean_name("12345678 x").as_deref(), Some("12345678 x"));
     }
 
     #[test]

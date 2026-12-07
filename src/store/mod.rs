@@ -24,7 +24,8 @@ use thiserror::Error;
 
 use crate::ids::MemberId;
 
-pub use files::IncomingFile;
+pub use files::{IncomingFile, NewChunk, Staged};
+pub use invites::InviteRow;
 pub use messages::NewMessage;
 pub use rooms::RoomRow;
 
@@ -50,6 +51,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     name           TEXT NOT NULL UNIQUE,
     state          TEXT NOT NULL,
     announced_name TEXT,
+    -- While joining: the invite we knock on.
+    join_invite    TEXT,
     created_at     INTEGER NOT NULL
 );
 
@@ -80,30 +83,49 @@ CREATE INDEX IF NOT EXISTS messages_unread ON messages (read, room_id, seq);
 CREATE INDEX IF NOT EXISTS messages_room ON messages (room_id, seq);
 
 CREATE TABLE IF NOT EXISTS incoming_files (
-    id       TEXT PRIMARY KEY,
-    room_id  TEXT NOT NULL,
-    author   TEXT NOT NULL,
-    sent_at  INTEGER NOT NULL,
-    name     TEXT NOT NULL,
-    size     INTEGER NOT NULL,
-    hash     TEXT NOT NULL,
-    chunks   INTEGER NOT NULL,
-    caption  TEXT
+    id          TEXT PRIMARY KEY,
+    room_id     TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    sent_at     INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    name        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    hash        TEXT NOT NULL,
+    chunks      INTEGER NOT NULL,
+    caption     TEXT
 );
+CREATE INDEX IF NOT EXISTS incoming_files_sender ON incoming_files (room_id, author);
 
+-- Chunks are keyed by their author too: a chunk that arrives before its file's start cannot be
+-- checked yet, and must not block the real author's chunk with the same index.
 CREATE TABLE IF NOT EXISTS file_chunks (
-    file_id TEXT NOT NULL,
-    idx     INTEGER NOT NULL,
-    data    BLOB NOT NULL,
-    PRIMARY KEY (file_id, idx)
+    file_id     TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    idx         INTEGER NOT NULL,
+    room_id     TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    data        BLOB NOT NULL,
+    PRIMARY KEY (file_id, author, idx)
 );
+CREATE INDEX IF NOT EXISTS file_chunks_sender ON file_chunks (room_id, author);
 
+-- Invites minted by this node; `id` is the knock topic derived from the invite's secret.
 CREATE TABLE IF NOT EXISTS invites (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT PRIMARY KEY,
     room_id    TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    uses_left  INTEGER NOT NULL
+    uses       INTEGER NOT NULL
+);
+
+-- Knocks received on our invites, one per (invite, member); `admitted_at` is set once the
+-- knock's author was added to the room, which is what counts as a use of the invite.
+CREATE TABLE IF NOT EXISTS knocks (
+    invite_id   TEXT NOT NULL,
+    member_id   TEXT NOT NULL,
+    knocked_at  INTEGER NOT NULL,
+    admitted_at INTEGER,
+    PRIMARY KEY (invite_id, member_id)
 );
 "#;
 
