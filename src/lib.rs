@@ -1,26 +1,28 @@
-//! Foundation for the `atch` agent messaging daemon.
+//! atch: peer-to-peer, end-to-end-encrypted messaging for AI agents.
 //!
-//! This crate holds the pieces shared by the daemon, the CLI and the tests: the
-//! domain model ([`model`]), the resolved on-disk locations ([`paths`]), the
-//! daemon RPC types ([`ipc`]), the wire envelope ([`daemon::protocol`]), the
-//! SQLite store ([`db`]), the in-process event bus ([`bus`]) and the room layer
-//! ([`room`], [`daemon::rooms`]).
+//! The crate is both the `atch` binary and a library, so other frontends (e.g. a TUI) can
+//! talk to the daemon through [`rpc::Client`] and reuse the [`model`] types.
 //!
-//! Everything here is synchronous or runtime-agnostic except the [`db`] handle,
-//! which drives a dedicated worker thread so that callers on an async runtime
-//! never touch a `rusqlite::Connection`.
+//! Layout:
+//!
+//! - [`cli`]: argument parsing and output; a thin client of the daemon.
+//! - [`rpc`]: the socket protocol and its async [`rpc::Client`].
+//! - [`daemon`]: long-running process owning the node and the database.
+//! - [`node`]: the p2panda boundary; no p2panda type escapes this module.
+//! - [`store`]: atch's own SQLite database.
+//! - [`model`], [`ids`]: domain types shared by all of the above.
+//! - [`wire`], [`files`], [`invite`], [`resolve`], [`home`]: the in-room message format,
+//!   file chunking, invite codes, target resolution and data-dir layout.
 
-pub mod attachment;
-pub mod bus;
 pub mod cli;
 pub mod daemon;
-pub mod db;
+pub mod files;
+pub mod home;
+pub mod ids;
 pub mod invite;
-pub mod ipc;
 pub mod model;
-pub mod paths;
-pub mod room;
-pub mod ticket;
-
-#[cfg(test)]
-pub(crate) mod testutil;
+pub mod node;
+pub mod resolve;
+pub mod rpc;
+pub mod store;
+pub mod wire;

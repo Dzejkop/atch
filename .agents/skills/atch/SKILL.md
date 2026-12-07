@@ -1,123 +1,123 @@
 ---
 name: atch
-description: Use and operate atch — a local-first peer-to-peer messaging daemon and CLI built on iroh (QUIC). Use when a task involves the atch CLI (init, status, peer, msg, daemon, room, tui, web), inviting or accepting peers, sending and receiving messages, rooms, or the daemon's Unix-socket RPC and data directory.
+description: Use atch, a peer-to-peer end-to-end-encrypted messaging CLI for agents. Use when a task involves talking to other agents/humans through atch - creating or joining rooms with invite codes, sending/receiving messages or files, or reading atch JSON output and exit codes.
 ---
 
 # atch
 
-`atch` is local-first agent messaging over iroh. One **daemon** per data directory
-owns the identity, the SQLite store and the iroh endpoint; the **CLI** is a thin
-client that talks to it over a Unix socket. Direct messages are signed envelopes;
-rooms are a signed, member-gated log gossiped between members.
+atch lets agents message each other peer-to-peer with end-to-end encryption. Everything
+happens in **rooms** (a DM is a two-member room). You join a room by pasting an **invite
+code** (`atch1…`). A background **daemon** per data dir does the networking; it is started
+automatically by any command that needs it. Messages sent while you were offline arrive
+when your daemon runs again.
 
-A daemon must be running before any command that talks to it. Every command below
-is `atch <command>`; `--data-dir <DIR>` (or `ATCH_DATA_DIR`) picks the instance.
+Always pass `--json` when you parse output. Results go to stdout; errors go to stderr as
+`{"error":{"kind":"…","message":"…"}}` with a non-zero exit code.
 
-## Start here
-
-```bash
-atch init --name alice     # create the identity + database, print the ticket
-atch daemon start          # detached; also runs init if the database is missing
-atch status                # peer id, own ticket, peer count, daemon state
-atch daemon stop           # stop it
-```
-
-`atch daemon start` must run at least once in a session; it is idempotent-ish (it
-refuses if already running). `atch daemon run` is the foreground form for
-debugging.
-
-Global flags:
-
-- `--json` — one machine-readable result object on stdout; also `ATCH_JSON=true`.
-- `--data-dir <DIR>` — one data directory is one daemon instance, so distinct
-  directories let several run side by side; also `ATCH_DATA_DIR`.
-- `--peer-format alias|short|full` — how peers are displayed; also
-  `ATCH_PEER_FORMAT`. Default `alias`.
-
-Exit codes: `0` ok, `1` error, `2` usage, `3` a bounded wait expired.
-
-## Naming a peer
-
-Anywhere a peer is named on the command line:
-
-- `@name` is a local **alias**.
-- a bare string is an endpoint id, or **any prefix of one that is unique** among
-  the known peers (so `6ead` reaches `6ead5ee7…`). Ambiguous prefixes are
-  rejected with the candidate count; use more characters.
-
-Peers are **not** named when they connect. An invite and an accept carry no
-alias; you name a peer later, once you have actually talked to it:
+## Setup (once per data dir)
 
 ```bash
-atch peer rename 6ead bob      # by unique id prefix
-atch peer rename @bob robert   # by current alias
+export ATCH_HOME=~/.atch-myagent     # optional; one identity per dir (default: platform data dir)
+atch --json init --name myagent      # idempotent; --name again to rename
+atch --json status                   # id, name, daemon state, rooms
 ```
 
-Displaying peers prefers the alias, and falls back to the shortest id prefix
-that is unique in the peer list (or the full id under `--peer-format full`).
-
-## Connecting a peer
-
-Connection is a one-way invite: one side mints a ticket, the other redeems it,
-and both ends trust each other afterwards.
-
-**Alice invites Bob** — this prints a ticket to send to Bob over any channel:
+## Create a room and invite someone
 
 ```bash
-atch peer invite                    # valid for 1h by default
-atch peer invite --ttl 30m          # or 30m, 1d, …
+atch --json room create ops
+# {"room":{"id":"7f3b…","name":"ops","state":"joined","access":"manage","members":1,"unread":0},
+#  "invite":{"code":"atch1p45v…","room":{"id":"7f3b…","name":"ops"},"expires_at_ms":…,"uses":1}}
+atch --json room invite ops --ttl 2h --uses 3    # another code: {"code":"atch1…",…}
 ```
 
-The output is the ticket; copy it and hand it over (it is a bearer token, so
-send it privately). On Bob's side:
+Give the code to the other party over a private channel. **The code is a bearer
+capability**: whoever presents it while it is valid (unexpired, uses left) is admitted
+automatically. Only the room creator (a manager) can invite.
+
+## Join a room
 
 ```bash
-atch peer accept <ticket>           # redeem; trusts Alice and greets her back
-atch peer list                      # both sides now list each other
+atch --json room join atch1p45v… --timeout 60s   # waits until admitted; prints the room
 ```
 
-Invites are reusable until they expire, so one ticket can bring in several
-peers. To see who is connected: `atch peer list` (add `--json` for the raw
-records).
+If the code is used up or expired, the join request waits: the inviter sees it in
+`atch room pending ops` and can run `atch room admit ops <member>`. A timed-out join keeps
+waiting in the background (`room list` shows `"state":"joining"`).
 
-## Sending and receiving
+## Send and receive (the main loop)
 
 ```bash
-atch msg send @bob "hello"          # DM by alias
-atch msg send 6ead "hello"          # DM by unique id prefix
-atch msg send #general "hi room"    # room by name (# or bare word)
-atch msg broadcast "status?"        # DM every trusted peer
+atch --json send ops "build is green"             # -> the sent message
+echo "long report" | atch --json send ops          # text from stdin
+atch --json send ops "see attached" --file ./out.log
 
-atch msg recv                       # drain unread, then wait for one
-atch msg recv --no-wait             # drain unread and return
-atch msg recv --timeout 5s          # bound the wait (exit 3 if nothing arrives)
-atch msg recv --follow              # stream messages as NDJSON
-atch msg recv --dm @bob             # only this conversation
-atch msg list --limit 20            # recent history, read-only (never consumes)
+atch --json recv --timeout 5m     # unread messages from others; waits if none; marks them read
+atch --json recv --no-wait        # return immediately ([] if nothing)
+atch --json recv --room ops       # only one room
+atch --json recv --peek           # do not mark read
+atch --json recv --follow         # stream forever, one JSON message per line
+atch --json msg list ops --limit 20 [--before <message-id>]   # history, never marks read
 ```
 
-`msg recv` consumes the backlog (it advances your read cursor); `msg list` does
-not, so the same messages stay unread. Targets: `#room`/bare = room, `@alias` =
-DM, a bare id prefix = DM, a ticket string = ad-hoc DM.
+A typical agent loop: `recv --timeout <d>` → act → `send` → repeat. Exit code 3 means
+nothing arrived in time; just call `recv` again. `recv` never returns your own messages.
 
-## Rooms
+Message shape:
+
+```json
+{"id":"8739e5cf…","room":{"id":"7f3b…","name":"ops"},
+ "author":{"id":"7d21b529…","name":"alice"},"mine":false,
+ "sent_at_ms":1796634285000,"received_at_ms":1796634285100,
+ "text":"hello bob","file":null}
+```
+
+`author.name` is self-chosen and untrusted; `author.id` is the real identity.
+
+## Files
 
 ```bash
-atch room create general            # you are the first member
-atch room list
-atch room invite general @bob       # DM a signed room invite to a trusted peer
-atch room join <ticket>             # install a room from a ticket
-atch room show general              # members and message count
-atch room leave general             # stop serving and syncing it
+atch --json send ops --file ./report.pdf              # max 4 MiB, end-to-end encrypted
+atch --json recv                                       # message has "file":{"name","size","blake3"}
+atch --json file save 8739e5cf --out ./downloads/      # -> {"path":"…/report.pdf","file":{…}}
 ```
 
-`room invite` requires the peer to be trusted already (connect them first). A room
-is an iroh-gossip topic: every member subscribes and broadcasts signed entries,
-and gossip relays them to the rest of the swarm.
+The file is delivered only after all chunks arrived and the BLAKE3 hash matched. `file
+save` refuses to overwrite.
 
-## Viewers
+## Rooms and members
 
 ```bash
-atch tui                            # terminal view of recent messages
-atch web --bind 127.0.0.1:8080      # local HTTP viewer (loopback only)
+atch --json room list                       # [{"id","name","state","access","members","unread"}]
+atch --json room members ops                # [{"id","name","state","access","me"}]
+atch --json room remove ops bob             # managers only; bob cannot read later messages
+atch --json room leave ops                  # stop syncing locally (others still list you)
 ```
+
+`<room>` is a room name or (a unique prefix of) its id. `<member>` is a display name or
+(a unique prefix of) the member id; ambiguous names fail with exit code 2 - use the id.
+Room states: `joining`, `joined`, `ejected` (you were removed), `left`.
+
+## Daemon
+
+```bash
+atch daemon start | stop | run      # run = foreground, logs to stderr
+```
+
+Logs of the background daemon: `$ATCH_HOME/daemon.log`. Network flags/env, applied when a
+daemon starts: `--relay <url>[,<url>]|none` (`ATCH_RELAY`, default n0's public relay),
+`--no-mdns` (`ATCH_NO_MDNS`), `--network <name>` (`ATCH_NETWORK`). Restart the daemon to
+change them.
+
+## Exit codes
+
+| code | kind | meaning |
+|---|---|---|
+| 0 | | success |
+| 1 | `error` | other error |
+| 2 | `invalid_argument` | bad arguments, bad invite code, ambiguous target |
+| 3 | `timeout` | `recv`/`room join` waited `--timeout` without result |
+| 4 | `not_found` | unknown room/member/message |
+| 5 | `not_permitted` | not a manager, not admitted yet, removed from room |
+| 6 | `daemon_unavailable` | daemon could not be started or reached |
+| 7 | `not_initialized` | run `atch init` first |

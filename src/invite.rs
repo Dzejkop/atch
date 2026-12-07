@@ -1,187 +1,239 @@
-//! The peer invite ticket and the join handshake it authorizes.
+//! The pasteable invite code.
 //!
-//! A [`InviteTicket`] carries the inviter's endpoint address plus a fresh random
-//! [`InviteToken`]. The inviter stores the token; an invited peer redeems the
-//! ticket with `atch peer accept`, which sends back an [`AcceptHandshake`] —
-//! the token plus the joiner's own endpoint ticket. Because only the inviter
-//! issued the token, a valid handshake proves the joiner is redeeming an invite
-//! the inviter created, so the inviter can trust it without trusting an
-//! unsolicited handshake.
+//! An invite code carries everything a joiner needs to find the room: the room id, the
+//! inviter's room name, the node ids of the inviter (first) and a few other members to use
+//! as bootstrap peers, and the relay URLs they use. It carries **no secret**: admission is
+//! decided by the inviter's daemon, which auto-admits whoever subscribes to the room while it
+//! has an unexpired invite with uses left. Anyone holding the code during that window can get
+//! in, so the code is a bearer capability and must be shared privately.
 //!
-//! The string form is the ecosystem ticket format — the `invite` kind prefix
-//! followed by base32 of [`InviteTicket::encode_bytes`], via
-//! [`iroh_tickets::Ticket`] — so it round-trips through the same tooling as
-//! `endpoint` and `room` tickets.
+//! Format: `atch1` followed by unpadded lowercase base32 of
+//!
+//! ```text
+//! room_id[32] | n_peers u8 | peer[32]* | name_len u8 | name | n_relays u8 | (len u16be | url)* | blake3(..)[0..4]
+//! ```
+//!
+//! The trailing 4-byte checksum catches truncated or mistyped codes.
 
-use std::{fmt, str::FromStr};
+use thiserror::Error;
 
-use iroh_tickets::{ParseError, Ticket, endpoint::EndpointTicket};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use crate::ids::{MemberId, RoomId};
 
-use crate::{model::InviteToken, ticket::Reader};
+/// Human-recognisable prefix; the digit is the format version.
+pub const PREFIX: &str = "atch1";
 
-/// The ticket format version this build writes and accepts.
-const VERSION: u8 = 1;
+/// Longest room name an invite can carry, in bytes (its length is encoded as one byte).
+pub const MAX_NAME_LEN: usize = 255;
 
-/// A ticket that invites a peer to connect and be trusted.
+/// Most bootstrap peers an invite carries (keeps codes pasteable).
+pub const MAX_PEERS: usize = 4;
+
+const MAX_RELAYS: usize = 4;
+const CHECKSUM_LEN: usize = 4;
+
+/// Decoded invite contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InviteTicket {
-    inviter: EndpointTicket,
-    token: InviteToken,
+pub struct InviteCode {
+    pub room: RoomId,
+    /// The room's name on the inviter's side; used as the default local name.
+    pub name: String,
+    /// Inviter first, then other members, used as bootstrap peers.
+    pub peers: Vec<MemberId>,
+    /// Relay URLs the peers can be reached through; empty for LAN-only setups.
+    pub relays: Vec<String>,
 }
 
-impl InviteTicket {
-    /// Builds a ticket inviting a peer to `inviter`, redeeming `token`.
-    pub const fn new(inviter: EndpointTicket, token: InviteToken) -> Self {
-        Self { inviter, token }
-    }
-
-    /// The inviter's endpoint ticket, which carries a usable direct address.
-    pub const fn inviter(&self) -> &EndpointTicket {
-        &self.inviter
-    }
-
-    /// The secret the inviter stored to authorize the join.
-    pub const fn token(&self) -> InviteToken {
-        self.token
-    }
-
-    /// The inviter's peer id.
-    pub fn inviter_id(&self) -> crate::model::PeerId {
-        crate::model::PeerId::from_public_key(self.inviter.endpoint_addr().id)
-    }
+/// An invite code could not be decoded.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum InviteError {
+    #[error("not an atch invite code (expected the prefix `{PREFIX}`)")]
+    Prefix,
+    #[error("invite code is not valid base32")]
+    Encoding,
+    #[error("invite code is truncated or corrupted")]
+    Malformed,
+    #[error("invite code checksum mismatch (was it copied completely?)")]
+    Checksum,
+    #[error("invite code field too long: {0}")]
+    TooLong(&'static str),
 }
 
-impl Ticket for InviteTicket {
-    const KIND: &'static str = "invite";
-
-    fn encode_bytes(&self) -> Vec<u8> {
-        let inviter = Ticket::encode_bytes(&self.inviter);
-        let mut out = Vec::with_capacity(1 + 32 + 4 + inviter.len());
-        out.push(VERSION);
-        out.extend_from_slice(self.token.as_bytes());
-        out.extend_from_slice(&(inviter.len() as u32).to_be_bytes());
-        out.extend_from_slice(&inviter);
-        out
-    }
-
-    fn decode_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
-        let mut cursor = Reader::new(bytes);
-        let version = cursor.byte()?;
-        if version != VERSION {
-            return Err(ParseError::verification_failed(
-                "unsupported invite ticket version",
-            ));
+impl InviteCode {
+    /// Renders the pasteable code.
+    pub fn encode(&self) -> Result<String, InviteError> {
+        if self.name.len() > MAX_NAME_LEN {
+            return Err(InviteError::TooLong("name"));
         }
-        let token = InviteToken::from_bytes(cursor.array32()?);
-        let inviter_len = cursor.u32()? as usize;
-        let inviter = EndpointTicket::decode_bytes(cursor.take(inviter_len)?)?;
-        cursor.finish()?;
-        Ok(Self { inviter, token })
+        if self.peers.is_empty() || self.peers.len() > MAX_PEERS {
+            return Err(InviteError::TooLong("peers"));
+        }
+        if self.relays.len() > MAX_RELAYS {
+            return Err(InviteError::TooLong("relays"));
+        }
+
+        let mut bytes = Vec::with_capacity(128);
+        bytes.extend_from_slice(self.room.as_bytes());
+        bytes.push(self.peers.len() as u8);
+        for peer in &self.peers {
+            bytes.extend_from_slice(peer.as_bytes());
+        }
+        bytes.push(self.name.len() as u8);
+        bytes.extend_from_slice(self.name.as_bytes());
+        bytes.push(self.relays.len() as u8);
+        for relay in &self.relays {
+            let len = u16::try_from(relay.len()).map_err(|_| InviteError::TooLong("relay"))?;
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(relay.as_bytes());
+        }
+        let checksum = blake3::hash(&bytes);
+        bytes.extend_from_slice(&checksum.as_bytes()[..CHECKSUM_LEN]);
+
+        let body = data_encoding::BASE32_NOPAD
+            .encode(&bytes)
+            .to_ascii_lowercase();
+        Ok(format!("{PREFIX}{body}"))
+    }
+
+    /// Parses a pasted code; surrounding whitespace is ignored.
+    pub fn decode(code: &str) -> Result<Self, InviteError> {
+        let body = code
+            .trim()
+            .strip_prefix(PREFIX)
+            .ok_or(InviteError::Prefix)?;
+        let bytes = data_encoding::BASE32_NOPAD
+            .decode(body.to_ascii_uppercase().as_bytes())
+            .map_err(|_| InviteError::Encoding)?;
+        if bytes.len() < CHECKSUM_LEN {
+            return Err(InviteError::Malformed);
+        }
+        let (payload, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+        if blake3::hash(payload).as_bytes()[..CHECKSUM_LEN] != *checksum {
+            return Err(InviteError::Checksum);
+        }
+
+        let mut reader = Reader(payload);
+        let room = RoomId::from_bytes(reader.array()?);
+        let n_peers = reader.byte()? as usize;
+        let peers = (0..n_peers)
+            .map(|_| reader.array().map(MemberId::from_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let name_len = reader.byte()? as usize;
+        let name = reader.string(name_len)?;
+        let n_relays = reader.byte()? as usize;
+        let relays = (0..n_relays)
+            .map(|_| {
+                let len = u16::from_be_bytes(reader.array()?) as usize;
+                reader.string(len)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !reader.0.is_empty() || peers.is_empty() {
+            return Err(InviteError::Malformed);
+        }
+
+        Ok(Self {
+            room,
+            name,
+            peers,
+            relays,
+        })
     }
 }
 
-impl fmt::Display for InviteTicket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&Ticket::encode_string(self))
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], InviteError> {
+        if self.0.len() < n {
+            return Err(InviteError::Malformed);
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
     }
-}
 
-impl FromStr for InviteTicket {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ticket::decode_string(s)
+    fn byte(&mut self) -> Result<u8, InviteError> {
+        Ok(self.take(1)?[0])
     }
-}
 
-impl Serialize for InviteTicket {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], InviteError> {
+        self.take(N)?.try_into().map_err(|_| InviteError::Malformed)
     }
-}
 
-impl<'de> Deserialize<'de> for InviteTicket {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        raw.parse().map_err(serde::de::Error::custom)
+    fn string(&mut self, n: usize) -> Result<String, InviteError> {
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| InviteError::Malformed)
     }
-}
-
-/// The body of a `peer_accept` DM: proof that the sender redeemed an invite.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcceptHandshake {
-    /// The token from the invite ticket the sender redeemed.
-    pub token: InviteToken,
-    /// The sender's own endpoint ticket, so the inviter can dial back.
-    pub ticket: EndpointTicket,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::{EndpointAddr, TransportAddr};
 
-    fn ticket() -> InviteTicket {
-        let key = iroh::SecretKey::generate();
-        let addr = EndpointAddr::from_parts(
-            key.public(),
-            [TransportAddr::Ip("127.0.0.1:40404".parse().unwrap())],
+    fn sample() -> InviteCode {
+        InviteCode {
+            room: RoomId::from_bytes([7; 32]),
+            name: "ops-room".into(),
+            peers: vec![MemberId::from_bytes([1; 32]), MemberId::from_bytes([2; 32])],
+            relays: vec!["https://euc1-1.relay.n0.iroh.link./".into()],
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        let invite = sample();
+        let code = invite.encode().unwrap();
+        assert!(code.starts_with("atch1"));
+        assert!(
+            code.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         );
-        InviteTicket::new(
-            EndpointTicket::new(addr),
-            InviteToken::from_bytes([9u8; 32]),
-        )
+        assert_eq!(InviteCode::decode(&code).unwrap(), invite);
+        assert_eq!(InviteCode::decode(&format!("  {code}\n")).unwrap(), invite);
     }
 
     #[test]
-    fn a_ticket_round_trips_through_its_string_form() {
-        let original = ticket();
-        let text = original.to_string();
-        assert!(text.starts_with("invite"), "unexpected prefix: {text}");
-
-        let parsed: InviteTicket = text.parse().unwrap();
-        assert_eq!(parsed.inviter_id(), original.inviter_id());
-        assert_eq!(parsed.token(), original.token());
-        assert_eq!(parsed, original);
-        assert_eq!(parsed.to_string(), text);
-    }
-
-    #[test]
-    fn a_truncated_or_foreign_ticket_is_an_error_not_a_panic() {
-        assert!("endpointwhatever".parse::<InviteTicket>().is_err());
-        assert!("room".parse::<InviteTicket>().is_err());
-        assert!("not-a-ticket".parse::<InviteTicket>().is_err());
-
-        let mut bytes = Ticket::encode_bytes(&ticket());
-        bytes.truncate(bytes.len() - 1);
-        assert!(InviteTicket::decode_bytes(&bytes).is_err());
-        assert!(InviteTicket::decode_bytes(&[]).is_err());
-    }
-
-    #[test]
-    fn a_ticket_with_trailing_data_is_rejected() {
-        let mut bytes = Ticket::encode_bytes(&ticket());
-        bytes.push(0);
-        assert!(InviteTicket::decode_bytes(&bytes).is_err());
-    }
-
-    #[test]
-    fn serde_uses_the_string_form() {
-        let original = ticket();
-        let json = serde_json::to_string(&original).unwrap();
-        let parsed: InviteTicket = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, original);
-    }
-
-    #[test]
-    fn a_handshake_round_trips_through_json() {
-        let handshake = AcceptHandshake {
-            token: InviteToken::from_bytes([3u8; 32]),
-            ticket: EndpointTicket::new(EndpointAddr::new(iroh::SecretKey::generate().public())),
+    fn round_trips_without_relays() {
+        let invite = InviteCode {
+            relays: vec![],
+            ..sample()
         };
-        let json = serde_json::to_string(&handshake).unwrap();
-        let parsed: AcceptHandshake = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, handshake);
+        let code = invite.encode().unwrap();
+        assert_eq!(InviteCode::decode(&code).unwrap(), invite);
+    }
+
+    #[test]
+    fn rejects_wrong_prefix_and_encoding() {
+        assert_eq!(InviteCode::decode("nope"), Err(InviteError::Prefix));
+        assert_eq!(InviteCode::decode("atch1!!!"), Err(InviteError::Encoding));
+    }
+
+    #[test]
+    fn detects_truncation_and_corruption() {
+        let code = sample().encode().unwrap();
+        let truncated = &code[..code.len() - 8];
+        assert!(InviteCode::decode(truncated).is_err());
+
+        // Flip one character in the middle of the payload.
+        let mut chars: Vec<char> = code.chars().collect();
+        let mid = chars.len() / 2;
+        chars[mid] = if chars[mid] == 'a' { 'b' } else { 'a' };
+        let corrupted: String = chars.into_iter().collect();
+        assert!(matches!(
+            InviteCode::decode(&corrupted),
+            Err(InviteError::Checksum | InviteError::Encoding | InviteError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn enforces_limits() {
+        let long_name = InviteCode {
+            name: "x".repeat(MAX_NAME_LEN + 1),
+            ..sample()
+        };
+        assert_eq!(long_name.encode(), Err(InviteError::TooLong("name")));
+        let no_peers = InviteCode {
+            peers: vec![],
+            ..sample()
+        };
+        assert_eq!(no_peers.encode(), Err(InviteError::TooLong("peers")));
     }
 }

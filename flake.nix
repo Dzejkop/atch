@@ -1,5 +1,5 @@
 {
-  description = "atch";
+  description = "atch: peer-to-peer, end-to-end-encrypted messaging for AI agents";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -18,11 +18,13 @@
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
           }));
+      # p2panda 0.8 needs rustc >= 1.96, newer than nixpkgs' default toolchain.
+      toolchain = pkgs: pkgs.rust-bin.stable.latest.default;
     in
     {
       devShells = forAllSystems (pkgs:
         let
-          rust = pkgs.rust-bin.stable.latest.default.override {
+          rust = (toolchain pkgs).override {
             extensions = [ "rust-src" "rust-analyzer" "clippy" ];
           };
         in
@@ -35,14 +37,23 @@
 
       packages = forAllSystems (pkgs:
         let
-          rust = pkgs.rust-bin.stable.latest.default;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = toolchain pkgs;
+            rustc = toolchain pkgs;
+          };
         in
         {
-          default = pkgs.rustPlatform.buildRustPackage {
+          default = rustPlatform.buildRustPackage {
             pname = "atch";
             version = "0.1.0";
-            src = ./.;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
+            };
             cargoLock.lockFile = ./Cargo.lock;
+            # Integration tests spawn daemons that discover each other via mDNS, which the
+            # Nix build sandbox does not allow. Run `cargo test` in the dev shell instead.
+            doCheck = false;
           };
         });
     };

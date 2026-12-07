@@ -1,265 +1,574 @@
-//! The `atch` command line: one module per command, plus shared output helpers.
+//! The `atch` command line: a thin client over the daemon's RPC socket.
 //!
-//! Commands are thin: they take the resolved [`Paths`], talk to the daemon over
-//! the Unix socket ([`crate::ipc::Client`]) and render the result. Human text
-//! and spinners go to stderr or stdout as documented; `--json` keeps stdout to
-//! the result payload only.
+//! Commands that need the daemon start it in the background if it is not running. Results go
+//! to stdout (one JSON document with `--json`); diagnostics go to stderr.
 //!
-//! Exit codes: `0` success, `1` error, `2` usage, `3` a bounded wait expired.
+//! Exit codes (stable):
+//!
+//! | code | meaning |
+//! |------|---------|
+//! | 0 | success |
+//! | 1 | other error |
+//! | 2 | usage error / invalid argument / ambiguous target |
+//! | 3 | timeout (`recv --timeout`, `room join --timeout`) |
+//! | 4 | not found (room, member, message) |
+//! | 5 | not permitted (not a manager, not admitted yet, removed) |
+//! | 6 | daemon unavailable (could not start or reach it) |
+//! | 7 | not initialised (run `atch init`) |
 
-pub mod accept;
-pub mod broadcast;
-pub mod daemon;
-pub mod init;
-pub mod list;
-pub mod msg;
-pub mod output;
-pub mod peer;
-pub mod recv;
-pub mod room;
-pub mod run;
-pub mod send;
-pub mod start;
-pub mod status;
-pub mod stop;
-pub mod tui;
-pub mod web;
+mod duration;
+mod output;
+mod process;
 
-use std::{fmt, io, time::Duration};
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+use std::time::Duration;
 
-use crate::{
-    db::DbError,
-    ipc::{Client, ClientError, ErrorKind, RpcError},
-    paths::{PathError, Paths},
-};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 
-/// A failure that carries the process exit code the CLI should use.
+use crate::home::Home;
+use crate::ids::MemberId;
+use crate::model::{DaemonStatus, Status, clean_name};
+use crate::node::{Identity, NetworkConfig};
+use crate::rpc::{Client, ClientError, ErrorKind};
+use duration::parse_duration;
+use output::Output;
+
+/// Relay used unless `--relay`/`ATCH_RELAY` says otherwise (n0's public iroh relay).
+pub const DEFAULT_RELAY: &str = "https://euc1-1.relay.n0.iroh.link./";
+
+/// Peer-to-peer, end-to-end-encrypted messaging for agents.
+#[derive(Debug, Parser)]
+#[command(name = "atch", version)]
+pub struct Cli {
+    /// Data directory (one identity + daemon per directory).
+    #[arg(long, env = "ATCH_HOME", global = true)]
+    home: Option<PathBuf>,
+
+    /// Print results as JSON on stdout (errors as JSON on stderr).
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(flatten)]
+    net: NetArgs,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+impl Cli {
+    /// Whether errors should be printed as JSON.
+    pub fn json_output(&self) -> bool {
+        self.json
+    }
+}
+
+/// Network settings, applied when this invocation starts a daemon.
+#[derive(Debug, Clone, Args)]
+pub struct NetArgs {
+    /// Relay URL(s), comma-separated, or `none` for LAN-only (mDNS).
+    #[arg(long, env = "ATCH_RELAY", global = true, default_value = DEFAULT_RELAY)]
+    relay: String,
+
+    /// Disable mDNS discovery on the local network.
+    #[arg(long, env = "ATCH_NO_MDNS", global = true)]
+    no_mdns: bool,
+
+    /// Network name; only nodes with the same name talk to each other.
+    #[arg(long, env = "ATCH_NETWORK", global = true, default_value = "atch/0")]
+    network: String,
+}
+
+impl NetArgs {
+    fn config(&self) -> NetworkConfig {
+        let relays = if self.relay.trim().eq_ignore_ascii_case("none") {
+            Vec::new()
+        } else {
+            self.relay
+                .split(',')
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        NetworkConfig {
+            network: self.network.clone(),
+            relays,
+            mdns: !self.no_mdns,
+        }
+    }
+
+    /// The same settings as command-line flags, for spawning the daemon.
+    fn to_args(&self) -> Vec<String> {
+        let mut args = vec![
+            format!("--relay={}", self.relay),
+            format!("--network={}", self.network),
+        ];
+        if self.no_mdns {
+            args.push("--no-mdns".into());
+        }
+        args
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Create this data dir's identity (idempotent; `--name` updates the display name).
+    Init {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Identity, daemon state, rooms and connectivity.
+    Status,
+    /// Manage the background daemon.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+    /// Create, join and manage rooms.
+    #[command(subcommand)]
+    Room(RoomCommand),
+    /// Send a message (text from arguments, or stdin when it is not a terminal) and/or a file.
+    Send {
+        room: String,
+        text: Vec<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Return unread messages from others and mark them read; waits if there are none.
+    Recv {
+        /// Only this room.
+        #[arg(long)]
+        room: Option<String>,
+        /// Give up waiting after this long (exit code 3).
+        #[arg(long, value_parser = parse_duration)]
+        timeout: Option<Duration>,
+        /// Return immediately, even with nothing unread.
+        #[arg(long, conflicts_with_all = ["timeout", "follow"])]
+        no_wait: bool,
+        /// Keep streaming messages (NDJSON with --json) until interrupted.
+        #[arg(long)]
+        follow: bool,
+        /// Do not mark returned messages as read.
+        #[arg(long, conflicts_with = "follow")]
+        peek: bool,
+    },
+    /// Read message history.
+    #[command(subcommand)]
+    Msg(MsgCommand),
+    /// Work with received files.
+    #[command(subcommand)]
+    File(FileCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Start in the background (no-op if running).
+    Start,
+    /// Stop and wait until it exited.
+    Stop,
+    /// Run in the foreground (logs to stderr).
+    Run,
+}
+
+#[derive(Debug, Subcommand)]
+enum RoomCommand {
+    /// Create a room; prints it and a single-use, 1h invite code.
+    Create { name: String },
+    /// Mint an invite code; joiners are auto-admitted while it is valid.
+    Invite {
+        room: String,
+        #[arg(long, default_value = "1h", value_parser = parse_duration)]
+        ttl: Duration,
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+    },
+    /// Join with an invite code and wait until admitted.
+    Join {
+        code: String,
+        #[arg(long, default_value = "60s", value_parser = parse_duration)]
+        timeout: Duration,
+    },
+    /// List rooms.
+    List,
+    /// List current members.
+    Members { room: String },
+    /// List join requests that were not auto-admitted.
+    Pending { room: String },
+    /// Admit a pending (or previously removed) member.
+    Admit { room: String, member: String },
+    /// Remove a member; they cannot read messages sent afterwards.
+    Remove { room: String, member: String },
+    /// Stop syncing a room locally (others still list you as a member).
+    Leave { room: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum MsgCommand {
+    /// Show history (ours and others'), oldest first; does not mark anything read.
+    List {
+        room: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+        /// Only messages that arrived before this message id (prefix).
+        #[arg(long)]
+        before: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FileCommand {
+    /// Copy a received (or sent) file out of the store.
+    Save {
+        message: String,
+        /// Target file or directory (default: current directory).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+/// Process exit codes; see the module docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Error = 1,
+    Usage = 2,
+    Timeout = 3,
+    NotFound = 4,
+    NotPermitted = 5,
+    Daemon = 6,
+    NotInitialized = 7,
+}
+
+/// A failed command: what to print and which exit code to use.
 #[derive(Debug)]
-pub enum CliError {
-    /// The arguments were wrong (exit 2).
-    Usage(String),
-    /// A bounded wait expired with no message (exit 3).
-    Timeout,
-    /// The daemon answered with an error (exit 1).
-    Rpc(RpcError),
-    /// Anything else (exit 1).
-    Message(String),
-    /// A filesystem or socket error (exit 1).
-    Io(io::Error),
+pub struct CliError {
+    pub exit: Exit,
+    pub message: String,
 }
 
 impl CliError {
-    /// Builds a plain error.
-    pub fn message(message: impl Into<String>) -> Self {
-        Self::Message(message.into())
+    fn new(exit: Exit, message: String) -> Self {
+        Self { exit, message }
     }
 
-    /// The process exit code for this error.
-    pub fn exit_code(&self) -> i32 {
-        match self {
-            CliError::Usage(_) => 2,
-            CliError::Timeout => 3,
-            CliError::Rpc(_) | CliError::Message(_) | CliError::Io(_) => 1,
+    /// Stable machine-readable kind, printed with `--json`.
+    pub fn kind(&self) -> &'static str {
+        match self.exit {
+            Exit::Error => "error",
+            Exit::Usage => "invalid_argument",
+            Exit::Timeout => "timeout",
+            Exit::NotFound => "not_found",
+            Exit::NotPermitted => "not_permitted",
+            Exit::Daemon => "daemon_unavailable",
+            Exit::NotInitialized => "not_initialized",
         }
     }
-
-    /// Maps an RPC error, turning a `timeout` kind into [`CliError::Timeout`].
-    pub fn from_rpc(error: RpcError) -> Self {
-        if error.kind == ErrorKind::Timeout {
-            CliError::Timeout
-        } else {
-            CliError::Rpc(error)
-        }
-    }
-
-    /// The JSON form used when `--json` is set (printed to stderr).
-    pub fn to_json(&self) -> serde_json::Value {
-        let (kind, message) = match self {
-            CliError::Usage(message) => ("usage", message.clone()),
-            CliError::Timeout => ("timeout", self.to_string()),
-            CliError::Rpc(error) => (error.kind.as_str(), error.message.clone()),
-            CliError::Message(message) => ("error", message.clone()),
-            CliError::Io(error) => ("io", error.to_string()),
-        };
-        serde_json::json!({ "error": { "kind": kind, "message": message } })
-    }
-}
-
-impl fmt::Display for CliError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CliError::Usage(message) | CliError::Message(message) => f.write_str(message),
-            CliError::Timeout => f.write_str("timed out waiting for a message"),
-            CliError::Rpc(error) => write!(f, "{}", error.message),
-            CliError::Io(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for CliError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            CliError::Io(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for CliError {
-    fn from(error: io::Error) -> Self {
-        CliError::Io(error)
-    }
-}
-
-impl From<PathError> for CliError {
-    fn from(error: PathError) -> Self {
-        CliError::message(describe(&error))
-    }
-}
-
-impl From<DbError> for CliError {
-    fn from(error: DbError) -> Self {
-        CliError::message(describe(&error))
-    }
-}
-
-impl From<anyhow::Error> for CliError {
-    fn from(error: anyhow::Error) -> Self {
-        CliError::message(format!("{error:#}"))
-    }
-}
-
-/// Renders an error with its cause chain, so a CLI message keeps the underlying
-/// reason (for example the SQLite error) rather than only the outer label.
-fn describe(error: &dyn std::error::Error) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }
 
 impl From<ClientError> for CliError {
-    fn from(error: ClientError) -> Self {
-        match error {
-            ClientError::Rpc(error) => CliError::from_rpc(error),
-            other => CliError::message(other.to_string()),
+    fn from(err: ClientError) -> Self {
+        let exit = match &err {
+            ClientError::Rpc(rpc) => match rpc.kind {
+                ErrorKind::InvalidArgument | ErrorKind::Ambiguous => Exit::Usage,
+                ErrorKind::NotFound => Exit::NotFound,
+                ErrorKind::NotPermitted => Exit::NotPermitted,
+                ErrorKind::Timeout => Exit::Timeout,
+                ErrorKind::Internal => Exit::Error,
+            },
+            ClientError::NotRunning(_) | ClientError::Io(_) | ClientError::Protocol(_) => {
+                Exit::Daemon
+            }
+        };
+        CliError::new(exit, err.to_string())
+    }
+}
+
+fn error(err: impl std::fmt::Display) -> CliError {
+    CliError::new(Exit::Error, err.to_string())
+}
+
+#[derive(Serialize)]
+struct InitResult {
+    id: MemberId,
+    name: String,
+    home: String,
+    created: bool,
+}
+
+#[derive(Serialize)]
+struct DaemonResult {
+    running: bool,
+    pid: Option<u32>,
+}
+
+/// Runs one CLI invocation.
+pub async fn run(cli: Cli) -> Result<(), CliError> {
+    let out = Output { json: cli.json };
+    let home = Home::resolve(cli.home).map_err(error)?;
+    let net = cli.net;
+
+    match cli.command {
+        Command::Init { name } => init(&home, name, out).await,
+        Command::Status => status(&home, out).await,
+        Command::Daemon(DaemonCommand::Run) => {
+            init_daemon_logging();
+            crate::daemon::run(home, net.config()).await.map_err(|err| {
+                let exit = match err {
+                    crate::daemon::DaemonError::NotInitialized(_) => Exit::NotInitialized,
+                    _ => Exit::Daemon,
+                };
+                CliError::new(exit, err.to_string())
+            })
+        }
+        Command::Daemon(DaemonCommand::Start) => {
+            let client = process::ensure_running(&home, &net).await?;
+            let status = client.status().await?;
+            let result = DaemonResult {
+                running: true,
+                pid: status.daemon.pid,
+            };
+            out.emit(&result, |r| {
+                format!("daemon running (pid {})", r.pid.unwrap_or_default())
+            });
+            Ok(())
+        }
+        Command::Daemon(DaemonCommand::Stop) => {
+            let was_running = process::stop(&home).await?;
+            let result = DaemonResult {
+                running: false,
+                pid: None,
+            };
+            out.emit(&result, |_| {
+                if was_running {
+                    "daemon stopped".into()
+                } else {
+                    "daemon was not running".into()
+                }
+            });
+            Ok(())
+        }
+        command => {
+            let client = process::ensure_running(&home, &net).await?;
+            daemon_command(&client, command, out).await
         }
     }
 }
 
-/// Connects to the daemon at `paths`' socket.
-pub async fn connect_to(paths: &Paths) -> Result<Client, CliError> {
-    Client::connect(paths.socket_file()).await.map_err(|error| {
-        CliError::message(format!(
-            "cannot reach the daemon at {}: {error}",
-            paths.socket_file().display()
-        ))
-    })
-}
-
-/// Parses a duration like `500ms`, `5s`, `2m` or a bare number of seconds.
-pub fn parse_duration(raw: &str) -> Result<Duration, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("the duration is empty".to_owned());
-    }
-    let split = raw
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(raw.len());
-    let (number, unit) = raw.split_at(split);
-    let value: f64 = number
-        .parse()
-        .map_err(|_| format!("`{raw}` is not a valid duration"))?;
-    if !value.is_finite() || value < 0.0 {
-        return Err(format!("`{raw}` is not a valid duration"));
-    }
-    let seconds = match unit {
-        "" | "s" => value,
-        "ms" => value / 1000.0,
-        "m" => value * 60.0,
-        "h" => value * 3600.0,
-        other => return Err(format!("unknown duration unit `{other}`")),
+async fn init(home: &Home, name: Option<String>, out: Output) -> Result<(), CliError> {
+    home.ensure().map_err(error)?;
+    let path = home.identity_file();
+    let name = match name {
+        Some(raw) => Some(
+            clean_name(&raw)
+                .ok_or_else(|| CliError::new(Exit::Usage, "display name is empty".to_owned()))?,
+        ),
+        None => None,
     };
-    Duration::try_from_secs_f64(seconds).map_err(|_| format!("`{raw}` is out of range"))
+    let (identity, created) = match Identity::load(&path).map_err(error)? {
+        Some(mut identity) => {
+            if let Some(name) = name.filter(|n| n != identity.name()) {
+                let client = Client::new(home);
+                if client.is_running().await {
+                    // The daemon owns the identity while running; it saves and re-announces.
+                    client.set_name(&name).await?;
+                } else {
+                    identity.set_name(name.clone());
+                    identity.save(&path).map_err(error)?;
+                }
+                identity.set_name(name);
+            }
+            (identity, false)
+        }
+        None => {
+            let name = name.unwrap_or_else(default_name);
+            let identity = Identity::generate(name);
+            identity.save(&path).map_err(error)?;
+            (identity, true)
+        }
+    };
+    let result = InitResult {
+        id: identity.id(),
+        name: identity.name().to_owned(),
+        home: home.root().display().to_string(),
+        created,
+    };
+    out.emit(&result, |r| {
+        let verb = if r.created { "created" } else { "existing" };
+        format!("{verb} identity {} ({}) in {}", r.name, r.id, r.home)
+    });
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn default_name() -> String {
+    std::env::var("USER")
+        .ok()
+        .and_then(|user| clean_name(&user))
+        .unwrap_or_else(|| "agent".to_owned())
+}
 
-    #[test]
-    fn exit_codes_follow_the_command_surface() {
-        assert_eq!(CliError::Timeout.exit_code(), 3);
-        assert_eq!(CliError::Usage("x".into()).exit_code(), 2);
-        assert_eq!(CliError::message("x").exit_code(), 1);
-        assert_eq!(
-            CliError::from_rpc(RpcError::new(ErrorKind::NotImplemented, "x")).exit_code(),
-            1
-        );
-        assert_eq!(
-            CliError::from_rpc(RpcError::new(ErrorKind::Timeout, "x")).exit_code(),
-            3
-        );
-    }
+async fn status(home: &Home, out: Output) -> Result<(), CliError> {
+    let client = Client::new(home);
+    let status = if client.is_running().await {
+        client.status().await?
+    } else {
+        let identity = Identity::load(&home.identity_file())
+            .map_err(error)?
+            .ok_or_else(|| {
+                CliError::new(
+                    Exit::NotInitialized,
+                    format!(
+                        "no identity in {}; run `atch init` first",
+                        home.root().display()
+                    ),
+                )
+            })?;
+        Status {
+            id: identity.id(),
+            name: identity.name().to_owned(),
+            home: home.root().display().to_string(),
+            daemon: DaemonStatus {
+                running: false,
+                pid: None,
+                version: None,
+                network: None,
+            },
+            rooms: Vec::new(),
+        }
+    };
+    out.emit(&status, output::status);
+    Ok(())
+}
 
-    #[test]
-    fn a_timeout_rpc_error_becomes_the_timeout_exit() {
-        let error = CliError::from_rpc(RpcError::new(ErrorKind::Timeout, "late"));
-        assert!(matches!(error, CliError::Timeout));
-        assert!(matches!(
-            CliError::from_rpc(RpcError::new(ErrorKind::NotTrusted, "no")),
-            CliError::Rpc(_)
-        ));
+async fn daemon_command(client: &Client, command: Command, out: Output) -> Result<(), CliError> {
+    match command {
+        Command::Room(command) => room_command(client, command, out).await,
+        Command::Send { room, text, file } => {
+            let file = file
+                .map(|path| std::path::absolute(&path).map_err(error))
+                .transpose()?;
+            let text = message_text(text, file.is_some())?;
+            let message = client.send(&room, text, file).await?;
+            out.emit(&message, |m| m.id.to_hex());
+            Ok(())
+        }
+        Command::Recv {
+            room,
+            timeout,
+            no_wait,
+            follow,
+            peek,
+        } => {
+            if follow {
+                loop {
+                    let messages = client.recv(room.as_deref(), true, None, false).await?;
+                    for message in &messages {
+                        out.emit(message, output::message_line);
+                    }
+                }
+            }
+            let messages = client
+                .recv(room.as_deref(), !no_wait, timeout, peek)
+                .await?;
+            out.emit(&messages, |m| output::messages(m));
+            Ok(())
+        }
+        Command::Msg(MsgCommand::List {
+            room,
+            limit,
+            before,
+        }) => {
+            let messages = client.msg_list(&room, limit, before.as_deref()).await?;
+            out.emit(&messages, |m| output::messages(m));
+            Ok(())
+        }
+        Command::File(FileCommand::Save {
+            message,
+            out: target,
+        }) => {
+            let target = match target {
+                Some(path) => path,
+                None => std::env::current_dir().map_err(error)?,
+            };
+            let target = std::path::absolute(&target).map_err(error)?;
+            let saved = client.file_save(&message, target).await?;
+            out.emit(&saved, |s| s.path.display().to_string());
+            Ok(())
+        }
+        Command::Init { .. } | Command::Status | Command::Daemon(_) => {
+            Err(error("command does not need the daemon"))
+        }
     }
+}
 
-    #[test]
-    fn durations_parse_with_units() {
-        assert_eq!(parse_duration("5").unwrap(), Duration::from_secs(5));
-        assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
-        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
-        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
-        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
-        assert_eq!(
-            parse_duration(" 250ms ").unwrap(),
-            Duration::from_millis(250)
-        );
-        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
-        assert!(parse_duration("").is_err());
-        assert!(parse_duration("abc").is_err());
-        assert!(parse_duration("5x").is_err());
-        assert!(parse_duration("-5s").is_err());
-        // Finitely huge values must be a usage error, not a panic.
-        assert!(parse_duration("99999999999999999999999").is_err());
-        assert!(parse_duration("1e400s").is_err());
+async fn room_command(client: &Client, command: RoomCommand, out: Output) -> Result<(), CliError> {
+    match command {
+        RoomCommand::Create { name } => {
+            let created = client.room_create(&name).await?;
+            out.emit(&created, |c| {
+                format!("{}\n{}", output::room_line(&c.room), c.invite.code)
+            });
+        }
+        RoomCommand::Invite { room, ttl, uses } => {
+            let invite = client.room_invite(&room, ttl, uses).await?;
+            out.emit(&invite, |i| i.code.clone());
+        }
+        RoomCommand::Join { code, timeout } => {
+            let room = client.room_join(&code, Some(timeout)).await?;
+            out.emit(&room, output::room_line);
+        }
+        RoomCommand::List => {
+            let rooms = client.room_list().await?;
+            out.emit(&rooms, |r| output::rooms(r));
+        }
+        RoomCommand::Members { room } => {
+            let members = client.room_members(&room).await?;
+            out.emit(&members, |m| output::members(m));
+        }
+        RoomCommand::Pending { room } => {
+            let members = client.room_pending(&room).await?;
+            out.emit(&members, |m| output::members(m));
+        }
+        RoomCommand::Admit { room, member } => {
+            let member = client.room_admit(&room, &member).await?;
+            out.emit(&member, |m| format!("admitted {}", m.id));
+        }
+        RoomCommand::Remove { room, member } => {
+            let member = client.room_remove(&room, &member).await?;
+            out.emit(&member, |m| format!("removed {}", m.id));
+        }
+        RoomCommand::Leave { room } => {
+            let room = client.room_leave(&room).await?;
+            out.emit(&room, output::room_line);
+        }
     }
+    Ok(())
+}
 
-    #[test]
-    fn database_errors_keep_their_cause_in_the_rendered_message() {
-        let error = DbError::Column {
-            column: "messages.body",
-            source: Box::new(io::Error::other("disk on fire")),
-        };
-        let rendered = CliError::from(error).to_string();
-        assert!(
-            rendered.contains("disk on fire"),
-            "the cause must survive rendering: {rendered}"
-        );
+/// Text from arguments, else from stdin when it is piped (and no file is being sent alone).
+fn message_text(args: Vec<String>, has_file: bool) -> Result<Option<String>, CliError> {
+    if !args.is_empty() {
+        return Ok(Some(args.join(" ")));
     }
+    let stdin = std::io::stdin();
+    if has_file || stdin.is_terminal() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    stdin
+        .lock()
+        .read_to_string(&mut text)
+        .map_err(|err| CliError::new(Exit::Usage, format!("cannot read stdin: {err}")))?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok(Some(text))
+}
 
-    #[test]
-    fn path_errors_keep_their_cause_in_the_rendered_message() {
-        let error = PathError::Io {
-            path: std::path::PathBuf::from("/nowhere"),
-            source: io::Error::new(io::ErrorKind::NotFound, "no such directory"),
-        };
-        let rendered = CliError::from(error).to_string();
-        assert!(
-            rendered.contains("no such directory"),
-            "the cause must survive rendering: {rendered}"
-        );
-    }
+fn init_daemon_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("ATCH_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("atch=info,warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
 }
