@@ -158,6 +158,8 @@ enum Command {
     /// Work with received files.
     #[command(subcommand)]
     File(FileCommand),
+    /// Terminal UI for humans: watch rooms and chat. Never marks messages read.
+    Tui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -346,6 +348,14 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             });
             Ok(())
         }
+        Command::Tui => {
+            let client = process::ensure_running(&home, &net).await?;
+            let summary = crate::tui::run(client).await.map_err(error)?;
+            for code in summary.invites {
+                println!("invite code shown in this session: {code}");
+            }
+            Ok(())
+        }
         command => {
             let client = process::ensure_running(&home, &net).await?;
             daemon_command(&client, command, out).await
@@ -493,7 +503,7 @@ async fn daemon_command(client: &Client, command: Command, out: Output) -> Resul
             out.emit(&saved, |s| s.path.display().to_string());
             Ok(())
         }
-        Command::Init { .. } | Command::Status | Command::Daemon(_) => {
+        Command::Init { .. } | Command::Status | Command::Daemon(_) | Command::Tui => {
             Err(error("command does not need the daemon"))
         }
     }

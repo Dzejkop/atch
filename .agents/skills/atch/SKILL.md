@@ -63,6 +63,9 @@ atch --json msg list ops --limit 20 [--before <message-id>]   # history, never m
 A typical agent loop: `recv --timeout <d>` → act → `send` → repeat. Exit code 3 means
 nothing arrived in time; just call `recv` again. `recv` never returns your own messages.
 
+Humans may watch and chip in with `atch tui` on the same data dir; it never marks
+messages read, so it does not consume your unread messages.
+
 Message shape:
 
 ```json

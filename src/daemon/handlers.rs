@@ -334,7 +334,14 @@ impl Daemon {
             text,
             file,
         };
-        self.store.insert_message(&new).await?;
+        // Subscribers (e.g. the TUI) should see what any client of this daemon sends. If our
+        // own operation's echo got here first, it was stored and published there already.
+        if let Some(message) = self.store.insert_message(&new).await? {
+            self.publish_event(Event::Message {
+                message: message.clone(),
+            });
+            return Ok(message);
+        }
         self.store
             .message(id)
             .await?
