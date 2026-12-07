@@ -105,7 +105,7 @@ id_type!(
     InviteId
 );
 id_type!(
-    /// A file's encrypted content in the blob store: the BLAKE3 hash of the ciphertext (see
+    /// A file's content: its BLAKE3 hash, by which its sender serves it (see
     /// [`crate::blobs`]).
     BlobId
 );

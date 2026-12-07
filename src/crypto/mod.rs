@@ -56,11 +56,6 @@ pub fn random_id() -> Result<[u8; 32], CryptoError> {
     random()
 }
 
-/// A fresh random 32-byte secret key (a file's content key, see [`crate::files`]).
-pub fn random_key() -> Result<[u8; 32], CryptoError> {
-    random()
-}
-
 /// Fresh random bytes from the OS.
 fn random<const N: usize>() -> Result<[u8; N], CryptoError> {
     let mut bytes = [0; N];

@@ -190,52 +190,12 @@ pub struct Member {
     pub me: bool,
 }
 
-/// Whether a file's content is here yet. A message offering a file is delivered at once; its
-/// (encrypted) content is fetched from the sender separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileStatus {
-    /// Offered, not fetched yet (larger files are only fetched by `file save`).
-    Offered,
-    /// Being fetched, or waiting to retry.
-    Fetching,
-    /// Here: `file save` works without the sender.
-    Ready,
-    /// The last attempt failed (typically: the sender is offline). It is retried a few times
-    /// while the daemon runs, and again on `file save` or a daemon restart.
-    Failed,
-}
-
-impl FileStatus {
-    /// Stable string used in the database and JSON.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Offered => "offered",
-            Self::Fetching => "fetching",
-            Self::Ready => "ready",
-            Self::Failed => "failed",
-        }
-    }
-
-    /// Inverse of [`Self::as_str`].
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "offered" => Self::Offered,
-            "fetching" => Self::Fetching,
-            "ready" => Self::Ready,
-            "failed" => Self::Failed,
-            _ => return None,
-        })
-    }
-}
-
 /// Metadata of a file carried by a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     /// File name as given by the sender (sanitised to a single path component).
     pub name: String,
     pub size: u64,
-    pub status: FileStatus,
 }
 
 /// A delivered message.
@@ -272,8 +232,6 @@ pub struct Invite {
 pub enum Event {
     /// A message was delivered (ours or someone else's).
     Message { message: Message },
-    /// The status of a message's file changed; `message` is the whole updated message.
-    FileUpdated { message: Message },
     /// We were admitted to a room we were joining.
     RoomJoined { room: RoomRef },
     /// The owner removed us from a room.
@@ -360,14 +318,6 @@ mod tests {
         }
         for access in [Access::Member, Access::Owner] {
             assert_eq!(Access::parse(access.as_str()), Some(access));
-        }
-        for status in [
-            FileStatus::Offered,
-            FileStatus::Fetching,
-            FileStatus::Ready,
-            FileStatus::Failed,
-        ] {
-            assert_eq!(FileStatus::parse(status.as_str()), Some(status));
         }
     }
 }

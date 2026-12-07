@@ -12,6 +12,10 @@
 //! arrived (see `daemon/receive.rs`). Parked messages are bounded per author and per room, the
 //! oldest dropped first; parked `Leave`s count towards the bounds but are never dropped, since a
 //! lost one would leave us listing a member that left.
+//!
+//! The node only syncs rooms with peers we allowed (members, former members, the inviter), so
+//! operations by authors that were never members can reach the inbox only if an allowed peer
+//! relays them; the bounds are what limits that.
 
 use sqlx::Row;
 

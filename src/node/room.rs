@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::ids::RoomId;
-use crate::node::{Ack, AckInner, NodeError, NodeEvent, Published, convert, p2panda_err};
+use crate::node::{Ack, NodeError, NodeEvent, Published, convert, p2panda_err};
 use crate::wire::RoomOp;
 
 /// An open room stream.
@@ -133,7 +133,7 @@ fn operation_event(room: RoomId, operation: ProcessedOperation<RoomOp>) -> NodeE
         seq: u64::from(operation.processed().header().seq_num),
         sent_at_ms: operation.timestamp() / 1000,
         op: operation.message().clone(),
-        ack: Ack(AckInner::Room(Box::new(operation))),
+        ack: Ack(Box::new(operation)),
     }
 }
 

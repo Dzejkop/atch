@@ -232,6 +232,7 @@ dependencies = [
 name = "atch"
 version = "0.1.0"
 dependencies = [
+ "bao-tree",
  "blake3",
  "bytes",
  "cbor-core",
@@ -247,6 +248,7 @@ dependencies = [
  "iroh-blobs",
  "p2panda",
  "p2panda-core",
+ "p2panda-net",
  "p2panda-store",
  "p2panda-stream",
  "ratatui",

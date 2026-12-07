@@ -7,6 +7,21 @@
 //! the daemon acknowledges it. Swapping or upgrading the networking library should only touch
 //! this directory.
 //!
+//! **Who may sync a room.** The node runs p2panda's sync block list in restrictive mode: a log
+//! sync session on a room's topic, incoming or outgoing, is refused unless the daemon allowed
+//! the other node for that room ([`Node::allow`]). That is checked once, right after the topic
+//! handshake of each session, and covers everything p2panda exchanges about a room (the initial
+//! sync and the live mode after it; gossip only finds peers, it carries no operations). Anyone
+//! else who knows the room id can neither fetch the room's logs from us nor get operations into
+//! our store. It is a filter by *peer*, not by author: an allowed peer's node can still hand us
+//! other authors' logs of the room (whatever it accepted itself), and p2panda stores them before
+//! the daemon sees them, since it has no hook to refuse an operation by author. Allowing is
+//! permanent for the node's lifetime and never revoked; a session in progress is not cut when
+//! the daemon's view changes.
+//!
+//! Knock topics are the exception, since an inviter cannot know a joiner in advance: knocks go
+//! over ephemeral gossip, which the block list does not cover (see `knock.rs`).
+//!
 //! Each open room has one background task (see `room.rs`) that drains its stream into the node's
 //! event channel; each open knock topic (see `knock.rs`) has one too. Opening and closing a room
 //! or knock topic is serialized per key (see `slots.rs`), and closing waits until p2panda's
@@ -29,7 +44,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::ids::{InviteId, MemberId, RoomId};
-use crate::wire::{Knock, MemberKeys, RoomOp};
+use crate::wire::{MemberKeys, RoomOp};
 use knock::{KnockSlot, Role};
 use room::RoomSlot;
 use slots::Slots;
@@ -80,15 +95,14 @@ pub enum NodeEvent {
         ack: Ack,
     },
     /// `member` knocked on one of our invites (signed by them), naming `room` and its keys.
-    /// Re-delivered after a restart until acknowledged.
+    /// A joiner repeats its knock while it waits, so the same knock arrives again and again.
     Knock {
         invite: InviteId,
         member: MemberId,
         room: RoomId,
         keys: MemberKeys,
-        /// The knocker's clock.
-        sent_at_ms: u64,
-        ack: Ack,
+        /// The knocker's clock when it started asking (the same in all repeats of one request).
+        asked_at_ms: u64,
     },
     /// A sync session with a peer finished successfully.
     Synced { room: RoomId, peer: MemberId },
@@ -99,22 +113,12 @@ pub enum NodeEvent {
 /// p2panda's acknowledgement is a per-author, per-log high-water mark: acking an operation also
 /// stops the replay of every earlier operation of the same author in that log.
 #[derive(Debug)]
-pub struct Ack(AckInner);
-
-#[derive(Debug)]
-enum AckInner {
-    Room(Box<ProcessedOperation<RoomOp>>),
-    Knock(Box<ProcessedOperation<Knock>>),
-}
+pub struct Ack(Box<ProcessedOperation<RoomOp>>);
 
 impl Ack {
     /// Call only after the operation (and everything before it) has been durably processed.
     pub async fn ack(self) -> Result<(), NodeError> {
-        match self.0 {
-            AckInner::Room(operation) => operation.ack().await,
-            AckInner::Knock(operation) => operation.ack().await,
-        }
-        .map_err(p2panda_err)
+        self.0.ack().await.map_err(p2panda_err)
     }
 }
 
@@ -154,6 +158,8 @@ impl Node {
             .spawn()
             .await
             .map_err(|err| NodeError::Spawn(err.to_string()))?;
+        // Nobody syncs anything with us unless allowed (see the module docs).
+        inner.sync_block_list().restrictive().await;
 
         let (events, events_rx) = mpsc::unbounded_channel();
         let node = Self {
@@ -176,6 +182,20 @@ impl Node {
         let mut slot = self.rooms.write(id).await;
         if slot.is_none() {
             *slot = Some(RoomSlot::open(&self.inner, id, self.events.clone()).await?);
+        }
+        Ok(())
+    }
+
+    /// Lets `peers` sync `room` with us from now on (see the module docs); everyone not allowed
+    /// is refused. Takes effect for sync sessions that start afterwards: a refused peer that
+    /// initiated the session retries on its own (every few seconds while it keeps us as a sync
+    /// peer), but a session *we* refused to start is not retried until gossip offers the peer
+    /// again.
+    pub async fn allow(&self, room: RoomId, peers: &[MemberId]) -> Result<(), NodeError> {
+        let topic = convert::room_topic(room);
+        for peer in peers {
+            let key = convert::key_from_member(*peer)?;
+            self.inner.sync_block_list().allow_topic(key, topic).await;
         }
         Ok(())
     }
@@ -203,9 +223,7 @@ impl Node {
     pub async fn listen_for_knocks(&self, invite: InviteId) -> Result<(), NodeError> {
         let mut slot = self.knocks.write(invite).await;
         if slot.is_none() {
-            *slot = Some(
-                KnockSlot::open(&self.inner, invite, Role::Listen, self.events.clone()).await?,
-            );
+            *slot = Some(KnockSlot::listen(&self.inner, invite, self.events.clone()).await?);
         }
         Ok(())
     }
@@ -223,7 +241,8 @@ impl Node {
     }
 
     /// Knocks on `invite`, asking to be admitted to `room` with `keys`: publishes a signed
-    /// knock and keeps the topic open so it reaches the inviter (until [`Self::stop_knocking`]).
+    /// knock, again and again so it reaches the inviter whenever both are online, until
+    /// [`Self::stop_knocking`]. A new request replaces whatever we did on that topic before.
     pub async fn knock(
         &self,
         invite: InviteId,
@@ -231,14 +250,11 @@ impl Node {
         keys: MemberKeys,
     ) -> Result<(), NodeError> {
         let mut slot = self.knocks.write(invite).await;
-        if slot.is_none() {
-            *slot =
-                Some(KnockSlot::open(&self.inner, invite, Role::Knock, self.events.clone()).await?);
+        if let Some(previous) = slot.take() {
+            previous.close().await;
         }
-        match slot.as_ref() {
-            Some(knock) => knock.knock(room, keys).await,
-            None => Err(NodeError::P2panda("knock topic did not open".into())),
-        }
+        *slot = Some(KnockSlot::knock(&self.inner, invite, room, keys).await?);
+        Ok(())
     }
 
     /// Stops knocking on `invite` (no-op if not knocking).

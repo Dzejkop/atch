@@ -30,7 +30,7 @@ macro_rules! select_messages {
         concat!(
             "SELECT g.seq, g.id, g.room_id, r.name AS room_name, g.author,
                 m.name AS author_name, g.sent_at, g.received_at, g.text,
-                f.name AS file_name, f.size AS file_size, f.status AS file_status
+                f.name AS file_name, f.size AS file_size
              FROM messages g
              JOIN rooms r ON r.id = g.room_id
              LEFT JOIN members m ON m.room_id = g.room_id AND m.member_id = g.author
@@ -182,7 +182,6 @@ fn to_message(row: SqliteRow, me: MemberId) -> Result<Message, StoreError> {
         Some(name) => Some(FileInfo {
             name,
             size: row.try_get::<i64, _>("file_size")? as u64,
-            status: files::status(row.try_get("file_status")?)?,
         }),
         None => None,
     };

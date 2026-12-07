@@ -373,14 +373,6 @@ impl App {
                 }
                 vec![Effect::Refresh]
             }
-            Event::FileUpdated { message } => {
-                if let Some(view) = self.view_mut(message.room.id)
-                    && let Some(shown) = view.messages.iter_mut().find(|m| m.id == message.id)
-                {
-                    *shown = message;
-                }
-                Vec::new()
-            }
             Event::MembersChanged { .. } => vec![Effect::Refresh],
             Event::JoinRequest { room, member } => {
                 self.info(format!(

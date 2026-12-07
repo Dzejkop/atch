@@ -7,12 +7,12 @@
 //! This is atch's application protocol, kept separate from p2panda types so it can be reasoned
 //! about (and versioned) on its own.
 //!
-//! A file travels outside the room: its content, encrypted under a one-off key (see
-//! [`crate::files`]), is a blob that receivers fetch directly from the sender (see
-//! [`crate::blobs`]). The room only carries a [`Wire::File`] offer with the blob's hash, the key
-//! and where to fetch it, end-to-end encrypted like any message.
+//! A file travels outside the room: receivers fetch its content directly from the sender (see
+//! [`crate::blobs`]), over iroh's encrypted connection to the sender's endpoint. The room only
+//! carries a [`Wire::File`] offer with the content's hash and where to fetch it, end-to-end
+//! encrypted like any message.
 //!
-//! [`Knock`] is the only thing atch publishes outside a room: on an invite's knock topic.
+//! [`Knock`] is the only thing atch sends outside a room: on an invite's knock topic.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -88,13 +88,11 @@ pub enum Wire {
     Profile { name: String },
     /// A text message.
     Text { body: String },
-    /// A file offer: its content is the blob `blob` (BLAKE3 of the ciphertext), encrypted
-    /// under `key`, `size` bytes when decrypted, served by `provider`.
+    /// A file offer: `size` bytes whose BLAKE3 hash is `blob`, served by `provider`.
     File {
         name: String,
         size: u64,
         blob: ByteArray<32>,
-        key: ByteArray<32>,
         provider: BlobProvider,
         caption: Option<String>,
     },
@@ -109,13 +107,15 @@ pub struct BlobProvider {
     pub addrs: Vec<String>,
 }
 
-/// Published (signed, unencrypted) on an invite's knock topic by someone who holds the invite
-/// code and wants to be admitted. The operation's author is who gets admitted, with `keys`;
-/// `room` only guards against a knock meant for another room.
+/// Broadcast (signed, unencrypted, not stored) on an invite's knock topic by someone who holds
+/// the invite code and wants to be admitted, repeatedly while it waits. The message's author is
+/// who gets admitted, with `keys`; `room` only guards against a knock meant for another room.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Knock {
     pub room: ByteArray<32>,
     pub keys: MemberKeys,
+    /// The knocker's clock when it started this request; the same in every repeat of it.
+    pub asked_at_ms: u64,
 }
 
 /// A value could not be encoded or decoded.
@@ -148,7 +148,6 @@ mod tests {
             name: "report.pdf".into(),
             size: 3,
             blob: ByteArray::new([3; 32]),
-            key: ByteArray::new([4; 32]),
             provider: BlobProvider {
                 endpoint: ByteArray::new([5; 32]),
                 relays: Vec::new(),

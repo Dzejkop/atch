@@ -6,9 +6,9 @@
 //! node ids of the inviter (first) and a few other members to use as bootstrap peers, and the
 //! relay URLs they use.
 //!
-//! Admission is bound to the secret: the joiner publishes a signed *knock* (carrying its
-//! encryption keys) on a topic derived from it ([`InviteSecret::id`]), and the inviter's daemon,
-//! which listens on that topic until the invite expires, admits the knock's author while the
+//! Admission is bound to the secret: the joiner repeatedly gossips a signed *knock* (carrying
+//! its encryption keys) on a topic derived from it ([`InviteSecret::id`]), and the inviter's daemon,
+//! which listens on that topic until the invite expires (both must be online together), admits the knock's author while the
 //! invite has uses left (later knocks become join requests for `room admit`). Only someone who
 //! holds the code can derive the topic, so the code is a bearer capability *until it expires or
 //! is used up*. The room id it reveals stays useful metadata after that (see the README).

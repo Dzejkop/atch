@@ -24,7 +24,7 @@ use tracing::warn;
 use super::Daemon;
 use super::events::EventError;
 use crate::crypto::{Account, Recipient};
-use crate::ids::RoomId;
+use crate::ids::{MemberId, RoomId};
 use crate::model::Message;
 use crate::store::{NewMessage, Outgoing, Tx};
 use crate::wire::{Envelope, RoomOp};
@@ -172,6 +172,11 @@ impl Daemon {
         wait: bool,
     ) -> Result<(), EventError> {
         let mut progress = self.progress.subscribe();
+        if let RoomOp::Add { member, .. } = &op {
+            // The new member syncs the room with us as soon as it sees its `Add`.
+            let member = MemberId::from_bytes(member.into_array());
+            self.node.allow(room, &[member]).await?;
+        }
         let published = self.node.publish(room, op).await?;
         if !wait {
             return Ok(());

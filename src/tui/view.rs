@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::model::{FileStatus, Message, RoomState};
+use crate::model::{Message, RoomState};
 
 use super::app::{App, History, Link, RoomView};
 
@@ -172,13 +172,9 @@ fn message_lines(message: &Message, width: usize) -> Vec<Line<'static>> {
     if let Some(file) = &message.file {
         segments.push((
             format!(
-                "[file {}, {}{}] id {}",
+                "[file {}, {}] id {}",
                 clean(&file.name),
                 size(file.size),
-                match file.status {
-                    FileStatus::Ready => String::new(),
-                    status => format!(", {}", status.as_str()),
-                },
                 message.id.short()
             ),
             Style::new().fg(Color::Magenta),
@@ -406,7 +402,6 @@ mod tests {
         file.file = Some(FileInfo {
             name: "report.pdf".into(),
             size: 2048,
-            status: FileStatus::Ready,
         });
         app.update(Action::Event(Event::Message { message: file }));
         app.update(Action::Event(Event::Message {

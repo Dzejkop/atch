@@ -94,25 +94,27 @@ impl Store {
         rows.into_iter().map(invite_row).collect()
     }
 
-    /// Records that `member` knocked on `invite` at `knocked_at_ms` by its clock (idempotent;
-    /// the latest knock's time is kept).
+    /// Records that `member` knocked on `invite` in a request it started at `knocked_at_ms` by
+    /// its clock (idempotent; the latest request's time is kept). Returns whether this is a
+    /// request we had not recorded yet (none before, or a later one).
     pub async fn record_knock(
         &self,
         invite: InviteId,
         member: MemberId,
         knocked_at_ms: u64,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO knocks (invite_id, member_id, knocked_at) VALUES (?, ?, ?)
+    ) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "INSERT INTO knocks (invite_id, member_id, knocked_at) VALUES (?1, ?2, ?3)
              ON CONFLICT (invite_id, member_id)
-             DO UPDATE SET knocked_at = MAX(knocked_at, excluded.knocked_at)",
+             DO UPDATE SET knocked_at = excluded.knocked_at WHERE knocked_at < excluded.knocked_at",
         )
         .bind(invite.to_hex())
         .bind(member.to_hex())
         .bind(knocked_at_ms as i64)
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        Ok(changed > 0)
     }
 
     /// Join requests: knocks on `room`'s invites not settled by an `Add` of their member yet,
@@ -257,8 +259,13 @@ mod tests {
         let bob = MemberId::from_bytes([2; 32]);
         store.insert_invite(invite, room, 10_000, 2).await.unwrap();
 
-        store.record_knock(invite, bob, 100).await.unwrap();
-        store.record_knock(invite, bob, 200).await.unwrap();
+        assert!(store.record_knock(invite, bob, 100).await.unwrap());
+        assert!(store.record_knock(invite, bob, 200).await.unwrap());
+        assert!(
+            !store.record_knock(invite, bob, 200).await.unwrap(),
+            "a repeat of the same request is not new"
+        );
+        assert!(!store.record_knock(invite, bob, 150).await.unwrap());
         let waiting = store.waiting_knocks(room, Some(bob)).await.unwrap();
         assert_eq!(waiting.len(), 1, "one knock per (invite, member)");
         assert_eq!(waiting[0].invite.id, invite);

@@ -1,21 +1,29 @@
-//! The iroh-blobs boundary: where file content is stored and how it moves between peers.
+//! The iroh-blobs boundary: how file content moves between peers, without atch keeping a copy.
 //!
-//! Every iroh and iroh-blobs type stays inside this module tree, as p2panda's stay inside
-//! [`crate::node`]. Blobs are opaque, content-addressed byte strings (BLAKE3, verified while
-//! streaming); atch only ever stores file *ciphertext* here (see [`crate::files`]), so serving
-//! a blob reveals nothing to someone who lacks the key from the encrypted room message that
-//! offered it.
+//! Every iroh, iroh-blobs and bao-tree type stays inside this module tree, as p2panda's stay
+//! inside [`crate::node`]. A file is identified by the BLAKE3 hash of its content (iroh-blobs'
+//! verified streaming: every 16 KiB chunk group is checked against the hash as it arrives).
+//!
+//! **Offering** a file imports it into an iroh-blobs file system store *by reference*
+//! ([`ImportMode::TryReference`], data inlining off): the store records the file's path, size
+//! and hash tree (outboard), never its content, and serves the content by reading the file at
+//! that path whenever someone asks for its hash. If the file is moved, changed or deleted after
+//! it was offered, fetching it fails (unreadable, or content that no longer matches the hash).
+//! The store lives under `blobs/` and is only created by the first offer, so a node that never
+//! offers a file has none; garbage collection is off, so references stay until the data dir is
+//! deleted.
+//!
+//! **Fetching** streams a blob straight from its provider into a writer the caller chooses,
+//! without any store: only content that verified against the hash is written, and nothing
+//! beyond the offered size is ever requested.
 //!
 //! p2panda's node does not expose its iroh endpoint, so blobs get their own: a second iroh
 //! endpoint with its own persisted key (`key.rs`), the same relays as the node and no address
 //! lookup service; it rebinds the UDP ports it had before a restart (`port.rs`) so that the
-//! direct addresses in earlier offers stay valid. It serves every blob in the store, ours and
-//! those we fetched, to anyone who asks by hash (no access control: the hash is only known to
-//! room members, and the content is ciphertext) and fetches blobs directly from the endpoint a
-//! file offer names (`addr.rs`).
-//!
-//! The store is iroh-blobs' file system store under `blobs/`, with garbage collection off:
-//! blobs stay until the data dir is deleted.
+//! direct addresses in earlier offers stay valid. Connections are encrypted and authenticate the
+//! provider's endpoint id named in the offer (`addr.rs`). It serves every offered file to anyone
+//! who asks by hash: there is no access control (the hash only travels in end-to-end encrypted
+//! offers).
 
 mod addr;
 mod key;
@@ -23,26 +31,29 @@ mod port;
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use bao_tree::io::BaoContentItem;
 use iroh::endpoint::{BindOpts, presets};
 use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};
-use iroh_blobs::api::blobs::BlobStatus;
-use iroh_blobs::api::remote::GetProgressItem;
-use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest};
+use iroh_blobs::api::blobs::{AddPathOptions, BlobStatus, ImportMode};
+use iroh_blobs::get::fsm::{self, BlobContentNext, ConnectedNext, EndBlobNext};
+use iroh_blobs::protocol::GetRequest;
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::{BlobsProtocol, Hash};
+use iroh_blobs::store::fs::options::{InlineOptions, Options};
+use iroh_blobs::{BlobFormat, BlobsProtocol, Hash};
 use thiserror::Error;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 use crate::ids::BlobId;
 use crate::wire::BlobProvider;
 
-/// How long connecting to a provider may take before it counts as unreachable.
+/// Longest wait for a connection to a provider before it counts as unreachable.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Failures at the blobs boundary; library errors are flattened to strings.
@@ -53,37 +64,52 @@ pub enum BlobsError {
     #[error("cannot start the blobs endpoint: {0}")]
     Spawn(String),
     #[error("cannot read or write {path}: {source}")]
-    Key {
-        path: std::path::PathBuf,
-        source: io::Error,
-    },
+    Key { path: PathBuf, source: io::Error },
     #[error("invalid relay URL `{0}`")]
     InvalidRelay(String),
+    #[error("cannot offer {path}: {reason}")]
+    Offer { path: PathBuf, reason: String },
     #[error("the offer's provider address is unusable: {0}")]
     InvalidProvider(String),
     /// The provider could not be reached at all (offline, or no common network path).
     #[error("cannot connect to the provider: {0}")]
     Unreachable(String),
-    /// Connected, but the transfer did not finish.
+    /// Connected, but the provider did not deliver the offered content (it no longer has the
+    /// file, the file changed since it was offered, or the transfer broke off).
     #[error("transfer failed: {0}")]
     Transfer(String),
-    #[error("the provider's blob is not the offered {expected} bytes")]
+    #[error("the provider's file is not the offered {expected} bytes (changed since?)")]
     WrongSize { expected: u64 },
-    #[error("blob store error: {0}")]
-    Local(String),
+    #[error("the transfer did not finish in time")]
+    TimedOut,
+    /// Writing the fetched content failed locally.
+    #[error("cannot write the file: {0}")]
+    Write(io::Error),
 }
 
-/// The blob store and the endpoint serving it.
+/// The blobs endpoint, and the store of the files we offered once there is one.
 pub struct Blobs {
+    endpoint: Endpoint,
+    relays: Vec<RelayUrl>,
+    store_dir: PathBuf,
+    server: OnceCell<Server>,
+}
+
+/// The store of our offered files and the router that serves them.
+struct Server {
     store: FsStore,
     router: Router,
-    relays: Vec<RelayUrl>,
 }
 
 impl Blobs {
-    /// Opens the store in `dir` and starts the endpoint (key in `key_path`, its ports next to
-    /// it with the extension `port`), using `relays` (none: direct connections only).
-    pub async fn spawn(dir: &Path, key_path: &Path, relays: &[String]) -> Result<Self, BlobsError> {
+    /// Starts the endpoint (key in `key_path`, its ports next to it with the extension `port`),
+    /// using `relays` (none: direct connections only). Files offered before are served again
+    /// from the store in `store_dir`, if there is one.
+    pub async fn spawn(
+        store_dir: &Path,
+        key_path: &Path,
+        relays: &[String],
+    ) -> Result<Self, BlobsError> {
         let relays = relays
             .iter()
             .map(|url| {
@@ -91,9 +117,6 @@ impl Blobs {
                     .map_err(|_| BlobsError::InvalidRelay(url.clone()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let store = FsStore::load(dir)
-            .await
-            .map_err(|err| BlobsError::Store(err.to_string()))?;
         let relay_mode = match relays.is_empty() {
             true => RelayMode::Disabled,
             false => RelayMode::custom(relays.clone()),
@@ -117,110 +140,164 @@ impl Blobs {
         let bound = port::Ports::of(&endpoint.bound_sockets());
         bound.warn_if_moved(remembered);
         bound.save(&ports_path);
-        let router = Router::builder(endpoint)
-            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
-            .spawn();
-        Ok(Self {
-            store,
-            router,
+        let blobs = Self {
+            endpoint,
             relays,
-        })
+            store_dir: store_dir.to_owned(),
+            server: OnceCell::new(),
+        };
+        if store_dir.exists() {
+            blobs.server().await?;
+        }
+        Ok(blobs)
     }
 
-    /// Where others fetch our blobs from, for an offer.
+    /// Where others fetch our files from, for an offer.
     pub fn provider(&self) -> BlobProvider {
-        addr::to_provider(&self.router.endpoint().addr(), &self.relays)
+        addr::to_provider(&self.endpoint.addr(), &self.relays)
     }
 
-    /// Stores a blob read from `data`; returns its id once it is durably stored.
-    pub async fn add(
-        &self,
-        data: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
-    ) -> Result<BlobId, BlobsError> {
-        let tag = self
-            .store
-            .add_stream(data)
-            .await
+    /// Makes the regular file at the absolute `path` fetchable by its hash, without copying
+    /// it (see the module docs). Returns its id and size once the reference is durably stored.
+    pub async fn offer(&self, path: &Path) -> Result<(BlobId, u64), BlobsError> {
+        let offer_err = |reason: String| BlobsError::Offer {
+            path: path.to_owned(),
+            reason,
+        };
+        let store = &self.server().await?.store;
+        let tag = store
+            .add_path_with_opts(AddPathOptions {
+                path: path.to_owned(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::TryReference,
+            })
             .temp_tag()
             .await
-            .map_err(local)?;
-        self.store.sync_db().await.map_err(local)?;
-        Ok(BlobId::from_bytes(*tag.hash().as_bytes()))
+            .map_err(|err| offer_err(err.to_string()))?;
+        let hash = tag.hash();
+        let size = match store.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { size }) => size,
+            Ok(_) => return Err(offer_err("incomplete after import".into())),
+            Err(err) => return Err(offer_err(err.to_string())),
+        };
+        store
+            .sync_db()
+            .await
+            .map_err(|err| offer_err(err.to_string()))?;
+        Ok((BlobId::from_bytes(*hash.as_bytes()), size))
     }
 
-    /// Whether the whole blob is in the store.
-    pub async fn has(&self, blob: BlobId) -> Result<bool, BlobsError> {
-        let status = self.store.blobs().status(hash(blob)).await.map_err(local)?;
-        Ok(matches!(status, BlobStatus::Complete { .. }))
-    }
-
-    /// Fetches `blob`, which must be `size` bytes, from `provider` (resuming what an earlier
-    /// attempt stored). Returns once it is complete and durably stored. Only the first `size`
-    /// bytes are ever requested, so however often it is retried, no more than that (rounded up
-    /// to a 1 KiB chunk) is stored for a blob that turns out to be larger.
+    /// Streams `blob`, which must be `size` bytes, from `provider` into `out`, giving up at
+    /// `deadline`. Everything written verified against the blob's hash; on an error, what was
+    /// written so far is a verified prefix the caller must discard.
     pub async fn fetch(
         &self,
         blob: BlobId,
         size: u64,
         provider: &BlobProvider,
+        out: &mut (impl AsyncWrite + Unpin),
+        deadline: Instant,
     ) -> Result<(), BlobsError> {
-        match self.store.blobs().status(hash(blob)).await.map_err(local)? {
-            BlobStatus::Complete { size: stored } if stored == size => return Ok(()),
-            BlobStatus::Complete { .. } => return Err(BlobsError::WrongSize { expected: size }),
-            _ => {}
-        }
-        let request = GetRequest::blob_ranges(hash(blob), ChunkRanges::bytes(..size));
-        let missing = self
-            .store
-            .remote()
-            .local_for_request(request)
-            .await
-            .map_err(local)?
-            .missing();
         let addr = addr::to_endpoint_addr(provider)?;
-        let connecting = self.router.endpoint().connect(addr, iroh_blobs::ALPN);
-        let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+        let connecting = self.endpoint.connect(addr, iroh_blobs::ALPN);
+        let connect_by = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+        let connection = tokio::time::timeout_at(connect_by, connecting)
             .await
             .map_err(|_| BlobsError::Unreachable("timed out".into()))?
             .map_err(|err| BlobsError::Unreachable(err.to_string()))?;
-        let mut progress = self
-            .store
-            .remote()
-            .execute_get(connection, missing)
-            .stream();
-        while let Some(item) = progress.next().await {
-            match item {
-                // Payload bytes of this request; more than the whole blob means it is not ours.
-                GetProgressItem::Progress(bytes) if bytes > size => {
-                    return Err(BlobsError::WrongSize { expected: size });
-                }
-                GetProgressItem::Progress(_) => {}
-                GetProgressItem::Done(_) => break,
-                GetProgressItem::Error(err) => return Err(BlobsError::Transfer(err.to_string())),
-            }
-        }
-        match self.store.blobs().status(hash(blob)).await.map_err(local)? {
-            BlobStatus::Complete { size: stored } if stored == size => {}
-            BlobStatus::Complete { .. } => return Err(BlobsError::WrongSize { expected: size }),
-            _ => {
-                return Err(BlobsError::Transfer(
-                    "the provider stopped early, or its blob is larger than offered".into(),
-                ));
-            }
-        }
-        self.store.sync_db().await.map_err(local)
-    }
-
-    /// Reads a complete blob.
-    pub fn reader(&self, blob: BlobId) -> impl AsyncRead + Send + Unpin + use<> {
-        self.store.blobs().reader(hash(blob))
+        tokio::time::timeout_at(deadline, receive(connection, hash(blob), size, out))
+            .await
+            .map_err(|_| BlobsError::TimedOut)?
     }
 
     /// Stops serving and flushes the store.
     pub async fn shutdown(&self) {
-        // Shutting the router down also shuts the store down (via the protocol handler).
-        let _ = self.router.shutdown().await;
+        match self.server.get() {
+            // Shutting the router down also closes the endpoint and the store (via the
+            // protocol handler).
+            Some(server) => {
+                let _ = server.router.shutdown().await;
+            }
+            None => self.endpoint.close().await,
+        }
     }
+
+    /// The store and the router serving it, opened (and created) on first use.
+    async fn server(&self) -> Result<&Server, BlobsError> {
+        self.server
+            .get_or_try_init(|| async {
+                let store_err = |err: &dyn std::fmt::Display| BlobsError::Store(err.to_string());
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.store_dir)
+                    .map_err(|err| store_err(&err))?;
+                let options = Options {
+                    // Not even small files' content goes into the store's database.
+                    inline: InlineOptions {
+                        max_data_inlined: 0,
+                        ..InlineOptions::default()
+                    },
+                    ..Options::new(&self.store_dir)
+                };
+                let store = FsStore::load_with_opts(self.store_dir.join("blobs.db"), options)
+                    .await
+                    .map_err(|err| store_err(&err))?;
+                let router = Router::builder(self.endpoint.clone())
+                    .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
+                    .spawn();
+                Ok(Server { store, router })
+            })
+            .await
+    }
+}
+
+/// Receives one whole blob of `size` bytes on `connection`, writing its verified content to
+/// `out` in order.
+async fn receive(
+    connection: iroh::endpoint::Connection,
+    hash: Hash,
+    size: u64,
+    out: &mut (impl AsyncWrite + Unpin),
+) -> Result<(), BlobsError> {
+    let connected = fsm::start(connection, GetRequest::blob(hash), Default::default())
+        .next()
+        .await
+        .map_err(transfer)?;
+    let ConnectedNext::StartRoot(root) = connected.next().await.map_err(transfer)? else {
+        return Err(BlobsError::Transfer("unexpected response".into()));
+    };
+    let (mut content, claimed) = root.next().next().await.map_err(transfer)?;
+    // The claim is verified with the last chunk; checking it first means that no more than
+    // `size` bytes are ever read or written.
+    if claimed != size {
+        return Err(BlobsError::WrongSize { expected: size });
+    }
+    let mut written = 0;
+    let end = loop {
+        match content.next().await {
+            BlobContentNext::More((next, item)) => {
+                if let BaoContentItem::Leaf(leaf) = item.map_err(transfer)? {
+                    if leaf.offset != written {
+                        return Err(BlobsError::Transfer("content out of order".into()));
+                    }
+                    out.write_all(&leaf.data).await.map_err(BlobsError::Write)?;
+                    written += leaf.data.len() as u64;
+                }
+                content = next;
+            }
+            BlobContentNext::Done(end) => break end,
+        }
+    };
+    if written != size {
+        return Err(BlobsError::Transfer("the content ended early".into()));
+    }
+    out.flush().await.map_err(BlobsError::Write)?;
+    if let EndBlobNext::Closing(closing) = end.next() {
+        // Everything arrived and verified; this only ends the request politely.
+        let _ = closing.next().await;
+    }
+    Ok(())
 }
 
 /// Binds the endpoint on all interfaces at `ports` (0: any).
@@ -251,8 +328,8 @@ fn hash(blob: BlobId) -> Hash {
     Hash::from_bytes(*blob.as_bytes())
 }
 
-fn local(err: impl std::fmt::Display) -> BlobsError {
-    BlobsError::Local(err.to_string())
+fn transfer(err: impl std::fmt::Display) -> BlobsError {
+    BlobsError::Transfer(err.to_string())
 }
 
 #[cfg(test)]

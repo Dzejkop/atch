@@ -132,11 +132,11 @@ pub enum Effect {
     },
     /// Put text on the system clipboard (terminal OSC 52); handled by the UI, not an RPC.
     Copy(String),
-    /// Save a received file.
+    /// Fetch a received file from its sender.
     Save {
         /// Message id (prefix).
         message: String,
-        /// Target; the working directory if absent.
-        path: Option<PathBuf>,
+        /// Target file or directory (relative to the TUI's working directory).
+        path: PathBuf,
     },
 }

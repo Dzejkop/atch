@@ -1,7 +1,8 @@
 //! Who gets added to rooms we own: invites and knocks.
 //!
-//! A joiner publishes a knock, signed by its identity and carrying its encryption keys (which it
-//! signed too), on the topic of a live invite (proof it holds the code). The owner checks the
+//! A joiner broadcasts a knock, signed by its identity and carrying its encryption keys (which
+//! it signed too), on the topic of a live invite (proof it holds the code), again and again
+//! until it is admitted; a repeat of a request already recorded is ignored. The owner checks the
 //! keys' signature and adds it with an `Add` operation that embeds those keys, so every member
 //! can encrypt to it as soon as it sees the `Add`. The
 //! owner's room may not be ready yet when a knock arrives (right after a restart), so the room
@@ -117,14 +118,15 @@ impl Daemon {
         Ok(())
     }
 
-    /// `member` knocked on one of our invites with `keys`, at `knocked_at_ms` by its clock.
+    /// `member` knocked on one of our invites with `keys`, in a request it started at
+    /// `asked_at_ms` by its clock. Repeats of a request we have seen are ignored.
     pub(super) async fn on_knock(
         &self,
         invite: InviteId,
         member: MemberId,
         room: RoomId,
         keys: MemberKeys,
-        knocked_at_ms: u64,
+        asked_at_ms: u64,
     ) -> Result<(), EventError> {
         let Some(row) = self.store.invite(invite).await? else {
             return Ok(());
@@ -141,11 +143,11 @@ impl Daemon {
             warn!(invite = %invite.short(), "ignoring a knock: {err}");
             return Ok(());
         }
-        self.store
-            .record_knock(invite, member, knocked_at_ms)
-            .await?;
+        // Keys first: if we stop in between, the knock still counts as new next time.
         let previous = self.store.note_knocker(room, member, keys).await?;
-        if previous == Some(MemberState::Member) {
+        if !self.store.record_knock(invite, member, asked_at_ms).await?
+            || previous == Some(MemberState::Member)
+        {
             return Ok(());
         }
         let admitted = self.admit_waiting(room, Some(member)).await?;

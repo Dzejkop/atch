@@ -197,6 +197,10 @@ impl Daemon {
             if let Some(relay) = invite.relays.first() {
                 self.node.add_bootstraps(&invite.peers, relay).await?;
             }
+            // The owner (and the members the invite names) will sync the room with us once
+            // we are added; everyone else we learn about from the owner's log.
+            self.node.allow(id, &[invite.owner]).await?;
+            self.node.allow(id, &invite.peers).await?;
             self.node.open_room(id).await?;
             let keys = self.olm.lock().await.keys();
             self.node.knock(invite.secret.id(), id, keys).await?;

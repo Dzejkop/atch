@@ -8,7 +8,8 @@
 //! atch.db         messages, rooms, members, invites (plaintext SQLite); Olm sessions (encrypted
 //!                 under a key in identity.json)
 //! p2panda.db      p2panda's operations (encrypted message bodies, plaintext membership)
-//! blobs/          iroh-blobs store: encrypted file contents (ours and fetched ones)
+//! blobs/          iroh-blobs store of the files we offered: their paths and hash trees, never
+//!                 their content (created by the first offer)
 //! blobs.key       secret key of the endpoint that serves and fetches blobs (0600)
 //! blobs.port      UDP ports that endpoint rebinds after a restart
 //! daemon.sock     RPC socket (0600)
@@ -113,15 +114,16 @@ impl Home {
 
     /// Creates the directory tree with owner-only permissions.
     pub fn ensure(&self) -> Result<(), HomeError> {
-        for dir in [self.root.clone(), self.blobs_dir()] {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
-                .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)))
-                .map_err(|source| HomeError::Create { path: dir, source })?;
-        }
-        Ok(())
+        let dir = &self.root;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .and_then(|()| fs::set_permissions(dir, fs::Permissions::from_mode(0o700)))
+            .map_err(|source| HomeError::Create {
+                path: dir.clone(),
+                source,
+            })
     }
 
     pub fn root(&self) -> &Path {

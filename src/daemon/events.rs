@@ -57,19 +57,23 @@ impl From<EventError> for RpcError {
 /// The acknowledgement of an event that carries one, once it has been applied.
 pub(super) fn into_ack(event: NodeEvent) -> Option<Ack> {
     match event {
-        NodeEvent::Operation { ack, .. } | NodeEvent::Knock { ack, .. } => Some(ack),
-        NodeEvent::Synced { .. } => None,
+        NodeEvent::Operation { ack, .. } => Some(ack),
+        NodeEvent::Knock { .. } | NodeEvent::Synced { .. } => None,
     }
 }
 
 impl Daemon {
-    /// Re-subscribes to every room we are in or waiting to join, and knocks again on the
-    /// invites of rooms we are joining: the node's subscriptions follow the committed room
-    /// states (whatever a crash interrupted after a commit).
+    /// Re-subscribes to every room we are in or waiting to join, letting everyone who ever
+    /// was a member (and the owner) sync it with us, and knocks again on the invites of rooms
+    /// we are joining: the node's subscriptions follow the committed room states (whatever a
+    /// crash interrupted after a commit).
     pub(super) async fn open_rooms(&self) -> Result<(), DaemonError> {
         let rows = self.store.room_rows().await?;
         let keys = self.olm.lock().await.keys();
         for row in rows.into_iter().filter(|row| row.state.is_active()) {
+            let mut peers = self.store.admitted(row.id).await?;
+            peers.push(row.owner);
+            self.node.allow(row.id, &peers).await?;
             self.node.open_room(row.id).await?;
             if row.state == RoomState::Joining
                 && let Some(invite) = row.join_invite
@@ -81,12 +85,11 @@ impl Daemon {
         Ok(())
     }
 
-    /// Picks up work a previous run left unfinished: our unpublished messages, files not
-    /// fetched yet, our name where it was not announced, and knocks on rooms we own that were
-    /// not acted on. (Parked operations are the event processor's, see
-    /// [`Daemon::process_node_events`].) Failures are logged; the work stays queued.
+    /// Picks up work a previous run left unfinished: our unpublished messages, our name where
+    /// it was not announced, and knocks on rooms we own that were not acted on. (Parked
+    /// operations are the event processor's, see [`Daemon::process_node_events`].) Failures are
+    /// logged; the work stays queued.
     pub(super) async fn resume(&self) {
-        self.resume_fetches().await;
         if !self.flush_outbox().await {
             self.outbox_retry.notify_one();
         }
@@ -125,10 +128,9 @@ impl Daemon {
                 member,
                 room,
                 keys,
-                sent_at_ms,
-                ..
+                asked_at_ms,
             } => {
-                self.on_knock(*invite, *member, *room, *keys, *sent_at_ms)
+                self.on_knock(*invite, *member, *room, *keys, *asked_at_ms)
                     .await
             }
             NodeEvent::Synced { peer, .. } => {

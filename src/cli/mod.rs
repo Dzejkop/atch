@@ -28,7 +28,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use crate::daemon::{self, DEFAULT_AUTO_FETCH_MAX};
+use crate::daemon;
 use crate::home::Home;
 use crate::identity::Identity;
 use crate::ids::MemberId;
@@ -85,21 +85,9 @@ pub struct DaemonArgs {
     /// Network name; only nodes with the same name talk to each other.
     #[arg(long, env = "ATCH_NETWORK", global = true, default_value = "atch/0")]
     network: String,
-
-    /// Largest received file (bytes) fetched as soon as it is offered; larger ones are fetched
-    /// by `file save`.
-    #[arg(long, env = "ATCH_AUTO_FETCH_MAX", global = true, default_value_t = DEFAULT_AUTO_FETCH_MAX)]
-    auto_fetch_max: u64,
 }
 
 impl DaemonArgs {
-    fn config(&self) -> daemon::Config {
-        daemon::Config {
-            network: self.network_config(),
-            auto_fetch_max: self.auto_fetch_max,
-        }
-    }
-
     fn network_config(&self) -> NetworkConfig {
         let relays = if self.relay.trim().eq_ignore_ascii_case("none") {
             Vec::new()
@@ -123,7 +111,6 @@ impl DaemonArgs {
         let mut args = vec![
             format!("--relay={}", self.relay),
             format!("--network={}", self.network),
-            format!("--auto-fetch-max={}", self.auto_fetch_max),
         ];
         if self.no_mdns {
             args.push("--no-mdns".into());
@@ -239,13 +226,14 @@ enum MsgCommand {
 
 #[derive(Debug, Subcommand)]
 enum FileCommand {
-    /// Decrypt a received (or sent) file to disk, fetching it from its sender first if needed.
+    /// Fetch a received file straight from its sender (which must be online) to `dest`.
     Save {
+        /// The message offering the file (id or unique prefix).
         message: String,
-        /// Target file or directory (default: current directory).
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Give up waiting for the file's content after this long (exit code 3).
+        /// Target file, or an existing directory to put it in under its offered name. Never
+        /// overwritten.
+        dest: PathBuf,
+        /// Give up if the file has not arrived after this long (exit code 3).
         #[arg(long, default_value = "60s", value_parser = parse_duration)]
         timeout: Duration,
     },
@@ -340,13 +328,15 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Status => status(&home, out).await,
         Command::Daemon(DaemonCommand::Run) => {
             init_daemon_logging();
-            daemon::run(home, settings.config()).await.map_err(|err| {
-                let exit = match err {
-                    daemon::DaemonError::NotInitialized(_) => Exit::NotInitialized,
-                    _ => Exit::Daemon,
-                };
-                CliError::new(exit, err.to_string())
-            })
+            daemon::run(home, settings.network_config())
+                .await
+                .map_err(|err| {
+                    let exit = match err {
+                        daemon::DaemonError::NotInitialized(_) => Exit::NotInitialized,
+                        _ => Exit::Daemon,
+                    };
+                    CliError::new(exit, err.to_string())
+                })
         }
         Command::Daemon(DaemonCommand::Start) => {
             let client = process::ensure_running(&home, &settings).await?;
@@ -528,14 +518,10 @@ async fn daemon_command(client: &Client, command: Command, out: Output) -> Resul
         }
         Command::File(FileCommand::Save {
             message,
-            out: target,
+            dest,
             timeout,
         }) => {
-            let target = match target {
-                Some(path) => path,
-                None => std::env::current_dir().map_err(error)?,
-            };
-            let target = std::path::absolute(&target).map_err(error)?;
+            let target = std::path::absolute(&dest).map_err(error)?;
             let saved = client.file_save(&message, target, Some(timeout)).await?;
             out.show(&saved, |s| s.path.display().to_string())?;
             Ok(())

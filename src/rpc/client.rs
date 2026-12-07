@@ -227,7 +227,7 @@ impl Client {
         .await
     }
 
-    /// Decrypts a file to `out`, fetching its content first (up to `timeout`) if needed.
+    /// Fetches a received file from its sender to `out`, waiting up to `timeout`.
     pub async fn file_save(
         &self,
         message: &str,

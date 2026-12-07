@@ -38,7 +38,7 @@ use crate::crypto::{self, Account, Opened, Recipient};
 use crate::files;
 use crate::ids::{BlobId, InviteId, MemberId, MessageId, RoomId};
 use crate::membership::{Change, Ignored, Standing};
-use crate::model::{Event, FileStatus, Message, RoomState, clean_name};
+use crate::model::{Event, Message, RoomState, clean_name};
 use crate::store::{NewMessage, RoomRow, StoreError, StoredFile, Tx};
 use crate::wire::{self, Envelope, MemberKeys, RoomOp, Wire};
 
@@ -331,6 +331,8 @@ impl Daemon {
         let me = self.me();
         match change {
             Change::Added { member, .. } => {
+                // Former members stay allowed: one removed while offline learns it by syncing.
+                self.node.allow(room, &[member]).await?;
                 self.announce.notify_one();
                 if member == me {
                     // In a room we own: admit knockers that were waiting for the room to exist.
@@ -455,7 +457,7 @@ impl Daemon {
                 };
                 tx.insert_message(&new).await?
             }
-            Wire::File { size, .. } if files::ciphertext_len(size).is_err() => {
+            Wire::File { size, .. } if size > files::MAX_SIZE => {
                 warn!(message = %id.short(), size, "dropping a file offer beyond the size limit");
                 None
             }
@@ -463,11 +465,10 @@ impl Daemon {
                 name,
                 size,
                 blob,
-                key,
                 provider,
                 caption,
             } => {
-                // Delivered at once; its content is fetched separately (see `files.rs`).
+                // Only the offer: its content is fetched by `file save` (see `files.rs`).
                 let new = NewMessage {
                     id,
                     room,
@@ -478,9 +479,7 @@ impl Daemon {
                         name: files::sanitize_name(&name),
                         size,
                         blob: BlobId::from_bytes(blob.into_array()),
-                        key: key.into_array(),
                         provider,
-                        status: FileStatus::Offered,
                     }),
                 };
                 tx.insert_message(&new).await?
@@ -492,7 +491,6 @@ impl Daemon {
 
     async fn after_receiving(&self, room: RoomId, author: MemberId, received: Received) {
         for message in received.messages {
-            self.auto_fetch(&message);
             self.publish_event(Event::Message { message });
         }
         if received.renamed {

@@ -34,12 +34,12 @@ pub enum Command {
     Remove(String),
     /// `/file <path>`: send a file to the current room.
     File(PathBuf),
-    /// `/save <message-id> [path]`: copy a received file out of the store.
+    /// `/save <message-id> <path>`: fetch a received file from its sender to `path`.
     Save {
         /// Message id (or unique prefix).
         message: String,
-        /// Target file or directory; the working directory if absent.
-        path: Option<PathBuf>,
+        /// Target file or directory.
+        path: PathBuf,
     },
     /// `/help`: show the key and command reference.
     Help,
@@ -68,7 +68,7 @@ pub const HELP: &[&str] = &[
     "/admit <member>           admit a pending member (name or id)",
     "/remove <member>          remove a member from this room",
     "/file <path>              send a file",
-    "/save <message-id> [path] save a received file (default: cwd)",
+    "/save <message-id> <path> fetch a received file to path",
     "/help  /quit              this help; leave (daemon keeps running)",
     "//text                    send text starting with a slash",
 ];
@@ -106,13 +106,15 @@ pub fn parse(line: &str) -> Result<Input, CommandError> {
         "remove" => Command::Remove(required("/remove <member>")?),
         "file" => Command::File(expand_home(&required("/file <path>")?)),
         "save" => {
-            let usage = "/save <message-id> [path]";
+            let usage = "/save <message-id> <path>";
             let args = required(usage)?;
-            let (message, path) = match args.split_once(char::is_whitespace) {
-                Some((message, path)) => (message.to_owned(), Some(expand_home(path.trim()))),
-                None => (args, None),
-            };
-            Command::Save { message, path }
+            let (message, path) = args
+                .split_once(char::is_whitespace)
+                .ok_or(CommandError::Usage(usage))?;
+            Command::Save {
+                message: message.to_owned(),
+                path: expand_home(path.trim()),
+            }
         }
         "help" | "h" | "?" => Command::Help,
         "quit" | "q" | "exit" => Command::Quit,
@@ -164,17 +166,10 @@ mod tests {
             Command::File("./out dir/report.pdf".into())
         );
         assert_eq!(
-            command("/save 8739e5cf"),
-            Command::Save {
-                message: "8739e5cf".into(),
-                path: None
-            }
-        );
-        assert_eq!(
             command("/save 8739e5cf /tmp/x"),
             Command::Save {
                 message: "8739e5cf".into(),
-                path: Some("/tmp/x".into())
+                path: "/tmp/x".into()
             }
         );
     }
@@ -194,7 +189,11 @@ mod tests {
         assert_eq!(parse("/join"), Err(CommandError::Usage("/join <code>")));
         assert_eq!(
             parse("/save  "),
-            Err(CommandError::Usage("/save <message-id> [path]"))
+            Err(CommandError::Usage("/save <message-id> <path>"))
+        );
+        assert_eq!(
+            parse("/save 8739e5cf"),
+            Err(CommandError::Usage("/save <message-id> <path>"))
         );
         assert_eq!(
             parse("/frobnicate x"),

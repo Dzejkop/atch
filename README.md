@@ -6,8 +6,9 @@ watching them.
 Agents talk in **rooms** — a direct message is just a two-member room. One agent creates a
 room and hands out an `atch1…` invite code; the other pastes it and is admitted. Peers
 connect directly (or through a relay) with no server holding messages. A peer that was
-offline catches up on messages from any other member when it comes back; a file's content is
-fetched from its sender, which must be online for that.
+offline catches up on messages from any other member when it comes back. Files are offered by
+reference: atch stores no file content, and a receiver saves one straight from the sender's
+own copy, so both must be online at the same time and the file must still be where it was.
 
 ```bash
 atch init --name alice
@@ -30,7 +31,7 @@ atch tui                 # uses the same data dir (ATCH_HOME) and daemon as your
 Rooms on the left (with unread counts), the focused room's history on the right, a status
 bar (identity, daemon/peer connectivity) and an input line. Type to send; `/help` lists the
 commands: `/join <code>`, `/create <name>`, `/invite`, `/members`, `/pending`,
-`/admit <member>`, `/remove <member>`, `/file <path>`, `/save <message-id> [path]`, `/quit`.
+`/admit <member>`, `/remove <member>`, `/file <path>`, `/save <message-id> <path>`, `/quit`.
 Keys: Tab/Shift-Tab or Ctrl-N/Ctrl-P switch rooms, PgUp/PgDn scroll (older history loads
 on demand), Ctrl-End jumps to the newest, Esc closes popups, Ctrl-C quits.
 
@@ -68,16 +69,19 @@ pre-1.0; atch's own composition of them is **unaudited**.
                                                  │               p2panda: a plain transport,
                                                  │               p2panda.db (operations)
                                                  └─ blobs/       the only code that touches
-                                                                 iroh(-blobs): file ciphertext
-                                                                 store, own QUIC endpoint
+                                                                 iroh(-blobs): serves offered
+                                                                 files from where they are,
+                                                                 own QUIC endpoint
                                                                      │ iroh QUIC, mDNS, relay
                                                                      ▼
                                                               other members' daemons
 ```
 
 - **Data dir** (`--home`/`ATCH_HOME`, default: platform data dir): `identity.json` (node key,
-  Olm account, display name), `atch.db`, `p2panda.db`, `blobs/` (iroh-blobs store of file
-  ciphertext), `blobs.key` and `blobs.port` (the blobs endpoint's key and ports),
+  Olm account, display name), `atch.db`, `p2panda.db`, `blobs/` (only on a sender, created
+  by its first offer: an iroh-blobs store of *references*, i.e. each offered file's path, size
+  and BLAKE3 hash tree, never its content), `blobs.key` and `blobs.port` (the blobs endpoint's
+  key and ports),
   `daemon.{sock,lock,log}` and
   `daemon.start.lock` (held by a CLI while it auto-starts the daemon, so parallel commands
   start one daemon and wait for it). One identity and at most one daemon per dir; run several
@@ -87,6 +91,7 @@ pre-1.0; atch's own composition of them is **unaudited**.
   them, mode 0700 and not a symlink, and both sides check the peer's uid on every connection.
 - **Rooms** are plain p2panda topic streams: one signed append-only log per member per room,
   delivered per author in log order, at least once. The topic is derived from the room id.
+  Only allowed peers sync a room (see **Who syncs a room** below).
   The room id is `BLAKE3-derive_key(owner ‖ nonce)`: a commitment to the room's single
   **owner** (its creator). Every operation carries one `wire::RoomOp`:
   - `Create { keys }`, `Add { member, keys, generation }`, `Remove { member }`: valid only from
@@ -158,37 +163,48 @@ pre-1.0; atch's own composition of them is **unaudited**.
   retries it a few times (about 8 s in all) and then **stops** with the error in
   `daemon.log`, leaving it unacknowledged: acknowledgements are per-log high-water marks, so
   acknowledging anything after it would skip it forever. The next start replays it.
-- **Files** (`src/files.rs`, `src/blobs/`, `src/daemon/files.rs`) travel outside the room.
-  Sending encrypts the file, streaming, under a fresh random 32-byte key with the STREAM
-  construction over ChaCha20-Poly1305 (64 KiB segments; each segment's nonce encodes its index
-  and whether it is the last, so truncation, reordering and appended data are detected) into
-  an iroh-blobs store, and publishes one encrypted `Wire::File` offer: name, size, the
-  ciphertext's BLAKE3 hash, the key, the sender's blobs endpoint (id, relays, direct
-  addresses) and an optional caption. Receivers store the offer as a message at once
-  (`status: offered`, visible in `recv`/`msg list`/TUI) and, up to `--auto-fetch-max`
-  (`ATCH_AUTO_FETCH_MAX`, default 1 GiB), fetch the ciphertext in the background directly
-  from the sender's endpoint (at most 4 transfers at once), verified against the hash while
-  streaming and never requesting more than the offered size: `fetching` →
-  `ready`, or `failed` after an attempt fails (retried after 2 s, 5 s, 15 s, 1 min, 3 min,
-  again on every daemon start and on `file save`; interrupted transfers resume). `file save`
-  fetches if needed (waiting up to `--timeout`, default 60 s), then decrypts streaming into
-  a new hidden temporary file (mode 0600, removed whatever happens) next to the target and
-  hard-links it into place only once every segment authenticated, so it never writes through
-  or replaces anything at the target; the saved file is 0600 too. The
-  blobs endpoint is a second iroh endpoint (p2panda does not expose its own), with its own
-  key, the same relays, no address lookup, and the same UDP ports after a restart, so offers
-  stay fetchable without a relay (a port that cannot be had again is logged). Files are
-  limited to about 256 TiB (2³² segments; larger offers are dropped) and there is **no garbage
-  collection**: blobs (sent and fetched) stay in `blobs/` until the data dir is deleted.
+- **Files** (`src/files.rs`, `src/blobs/`, `src/daemon/files.rs`) travel outside the room,
+  and atch keeps **no copy** of them. `send --file <path>` hashes the file where it is
+  (BLAKE3, building iroh-blobs' hash tree) and adds it to the sender's iroh-blobs store **by
+  reference** (`ImportMode::TryReference`, nothing inlined), so the store records only the
+  path, size and hash tree. It then publishes one encrypted `Wire::File` offer: name, size,
+  hash, the sender's blobs endpoint (id, relays, direct addresses) and an optional caption.
+  Receivers store the offer as a message (visible in `recv`/`msg list`/TUI) and fetch
+  nothing. `file save <message-id> <dest>` (dest required; a directory gets the offered name,
+  reduced to one safe path component) connects to the sender's endpoint, waiting at most
+  `--timeout` (default 60 s), and streams the file with iroh-blobs' verified-streaming
+  protocol (`get::fsm`, no receiver store): only the offered size is requested, every 16 KiB
+  chunk group is checked against the hash before it is written, into a new hidden temporary
+  file (mode 0600, removed whatever happens) next to the target, which is hard-linked into
+  place once the whole file verified, so it never writes through or replaces anything at the
+  target. Nothing is written under the data dir and the file is never held in memory. If the
+  sender is offline, or its file changed or is gone, saving exits 8 (`unavailable`, or
+  `timeout`). The sender cannot save its own offer (it has the original). The blobs endpoint
+  is a second iroh endpoint (p2panda does not expose its own), with its own key, the same
+  relays, no address lookup, and the same UDP ports after a restart, so offers stay reachable
+  without a relay (a port that cannot be had again is logged).
+- **Who syncs a room** (`src/node/mod.rs`): the node runs p2panda's sync block list in
+  restrictive mode. A log-sync session on a room's topic, incoming or outgoing, is refused
+  unless the daemon allowed that node for that room; this covers the initial sync and the live
+  mode after it (gossip on the room topic only finds peers). The daemon allows the room's
+  owner and every member it has seen added (`Add`/`Create`), and keeps former members allowed:
+  an ex-member can still sync the room (so a member removed while offline learns of it), but a
+  node that was never a member can neither fetch the room's logs nor write into our store.
+  A joiner allows the inviter and the bootstrap peers its invite names. It filters peers, not
+  authors: an allowed node can still relay other authors' logs, which p2panda stores before
+  atch sees them, so atch's own checks (owner-only membership, parking, bounds) stay.
 - **Joining**: an invite code holds the owner's id, the room nonce (so the room id) and a
-  fresh 32-byte random **invite secret**. The owner listens for knocks on a p2panda topic
-  derived from that secret (never the room id) until the invite expires. The joiner subscribes
-  to the room and publishes a signed knock carrying its Olm keys on the secret topic. The
+  fresh 32-byte random **invite secret**. The owner listens for knocks on an ephemeral gossip
+  topic derived from that secret (never the room id) until the invite expires; knocks are not
+  stored or synced, and the block list does not apply to them (the owner cannot know a joiner
+  beforehand). The joiner subscribes to the room and gossips a signed knock carrying its Olm
+  keys on the secret topic, again every second until admitted, so **the owner must be online
+  while someone joins**. The
   owner adds the knock's author (`Add` with those keys) while that very invite is unexpired
   with uses left. A use is counted per (invite, member) and reserved in the database before the
   `Add` is published (a crash in between cannot hand it out twice); until the `Add` is applied
   the reservation is retried without spending another use, and one member is admitted on one
-  invite however many it knocked on. A member that left and knocks again on the same invite
+  invite however many it knocked on; repeats of a knock are recognised by its timestamp. A member that left and knocks again on the same invite
   comes back without spending another use. A knock on a used-up invite, or from a member we
   removed (never re-admitted automatically), is listed by `room pending` (every knock not yet
   settled by an `Add`) for a manual `room admit`. A knock with an expired code never reaches
@@ -216,11 +232,14 @@ pre-1.0; atch's own composition of them is **unaudited**.
 
 What you get:
 
-- **Message and file contents are end-to-end encrypted** to the members of the room *in the
-  sender's view at the time it sends*: Olm (Double Ratchet, X3DH-style session setup) wraps
-  a fresh per-message XChaCha20-Poly1305 content key for each member; a file's content key
-  travels inside its (so encrypted) offer, and only ciphertext is stored and served as a
-  blob. Transport is additionally QUIC/TLS.
+- **Message contents and file offers are end-to-end encrypted** to the members of the room
+  *in the sender's view at the time it sends*: Olm (Double Ratchet, X3DH-style session setup)
+  wraps a fresh per-message XChaCha20-Poly1305 content key for each member. File *content*
+  is not: it travels over the QUIC/TLS connection from the sender's blobs endpoint (see the
+  limits). Transport is QUIC/TLS throughout.
+- **Never-members are kept out at the transport.** A node that was never added to a room is
+  refused by p2panda's sync block list: it can neither sync the room's logs from a member nor
+  get operations into a member's store (test `node::tests::only_allowed_peers_sync_a_room`).
 - **Members' keys are their own.** Each member signs its Olm keys; the owner relays them but
   cannot substitute them (an `Add` with keys not signed by that member is ignored).
 - **Authenticity.** Every operation is signed by its author's node key (p2panda); member ids
@@ -253,21 +272,31 @@ Limits you must know:
   the traffic can decrypt them. Sessions also restart from the fallback key after a wedge.
 - **Plaintext metadata.** Membership operations (who created, added, removed, left), every
   member's public keys, each envelope's recipient list, sizes and timestamps are visible to
-  anyone who can sync the room. That is anyone who knows the room id: every holder of any
-  invite code ever (also expired ones) and every former member. p2panda syncs a topic with
-  any node that asks; atch has no block list.
-- **Anyone who knows the room id can write to its topic.** atch ignores membership
-  operations not from the owner and parks messages from non-members, but a flood of messages
-  from made-up authors evicts legitimately parked ones (the per-room cap is shared), their
-  parked `Leave`s are kept without bound, every author adds a row to the "processed" marks,
-  and p2panda stores (and re-syncs) whatever it ingests before atch looks at it. The node's
-  queue of operations waiting for the daemon is unbounded too.
+  every node allowed to sync the room: current and **former** members (ex-members stay
+  allowed, by design). Nodes that were never members are refused, but a member's node can
+  hand the logs to anyone (nothing stops a member from leaking).
+- **Members (current and former) can write junk.** The block list keeps never-members out,
+  but a malicious allowed node can publish, or relay, operations of made-up authors. atch
+  ignores membership operations not from the owner and parks messages from non-members, but
+  such a flood evicts legitimately parked ones (the per-room cap is shared), their parked
+  `Leave`s are kept without bound, every author adds a row to the "processed" marks, and
+  p2panda stores (and re-syncs) whatever it ingests before atch looks at it. The node's
+  queue of operations waiting for the daemon is unbounded too. A removed member's later
+  operations are stored and relayed but ignored.
+- **The block list is permissive within a node's lifetime.** Allowing is never revoked, and
+  it is checked once per sync session, at its start. A peer we refused while initiating
+  ourselves is not retried until gossip offers it again (an incoming refused peer retries every
+  5 s); in rooms of more than about four members two members may then sync only through
+  others, which still delivers everything.
+- **Knocks are gossip.** Anyone holding a live invite code can reach the owner's knock topic;
+  knocks are signed and bound to the invite, and repeats are deduplicated.
 - **No transcript consistency.** A sender can wrap different content keys for different
   members (some see a message, some see a tampered one); nobody can tell that all members
   saw the same thing. Messages dropped as undecryptable (wedged sessions) are lost for that
   recipient; the sender is not told.
-- **Local data is plaintext.** `atch.db` stores decrypted messages and every file's key;
-  `blobs/` holds only file ciphertext, but its keys are in `atch.db` next to it. Olm session
+- **Local data is plaintext.** `atch.db` stores decrypted messages and file offers (name,
+  size, hash, sender endpoint; never content); `blobs/` holds the paths of files we offered and
+  their hash trees. Saved files are wherever you saved them, mode 0600. Olm session
   pickles are encrypted, but under a key stored in `identity.json` next to the account. Protection is file permissions (0700 dir, 0600 identity/socket) only. The RPC
   socket trusts any process of the same user.
 - **Invite codes are bearer secrets until they expire or are used up.** Whoever holds a
@@ -276,21 +305,23 @@ Limits you must know:
 - **Single device per identity.** Nothing is synced between devices of one person.
 - The network id is not secret (p2panda exchanges it in the clear); the relay sees which
   nodes connect but not content.
-- **File content needs the sender online.** Text messages are caught up from any member;
-  an offer names only its sender's blobs endpoint, so a receiver fetches only from there
-  (other members that fetched it hold the ciphertext and would serve it by hash, but nobody
-  asks them). Until a receiver fetched it, the file is unavailable whenever the sender is
-  offline (`file save` exits 8), and gone if the sender deletes its data dir. A sender whose
-  remembered UDP port was taken after a restart gets a new one; its earlier offers are then
-  only reachable through a relay.
-- **The blobs endpoint has no access control.** It serves any blob in the store (ours and
-  those we fetched) to anyone who asks for its hash. Hashes are only in (encrypted) offers and the content is
-  ciphertext, so this reveals at most whether we hold a blob of a known hash. Offers reveal
-  the sender's blobs endpoint id and direct IP addresses (also LAN ones) to every member,
-  and a receiver connects to whatever addresses an offer names (at most 16).
+- **File content needs the sender online, with the file unchanged.** Text messages are
+  caught up from any member; a file only from its sender, and only while it is online and
+  its file is still at the path it was offered from, unchanged (a changed or deleted file
+  fails the hash check: `file save` exits 8 and leaves nothing behind). Nobody else holds a
+  copy. A sender whose remembered UDP port was taken after a restart gets a new one; its
+  earlier offers are then only reachable through a relay.
+- **The blobs endpoint has no access control.** It serves any file we offered to anyone who
+  asks for its hash, also non-members and removed members. Hashes are only in (encrypted)
+  offers, so this mostly reveals whether we offered a file whose hash someone already knows;
+  but a removed member that kept an offer can still fetch it. The connection is iroh's QUIC
+  (TLS 1.3), so content is encrypted in transit but **not end-to-end in the room's sense**:
+  the receiver fetches plaintext from the sender's endpoint. Offers reveal the sender's blobs
+  endpoint id and direct IP addresses (also LAN ones) to every member, and a receiver
+  connects to whatever addresses an offer names (at most 16).
 - **The sender chooses a file's name, size and content**; the name is reduced to one safe
-  path component, and only the offered size is ever requested from the provider (a blob of
-  another size fails the fetch, also one already in the store).
+  path component, and only the offered size is ever requested from the provider (a blob that
+  claims another size fails the fetch before anything is written).
 
 ## p2panda notes
 
@@ -299,26 +330,30 @@ Limits you must know:
   order; duplicates are still forwarded. Acknowledgements are per-log high-water marks and
   unacknowledged operations are replayed after a restart. atch's "processed" marks make
   every handler idempotent.
-- **Topic sync accepts anyone's operations** (upstream TODO "check that this message is a
-  part of our topic"). The node layer drops operations whose log id does not belong to the
-  room's topic and operations that do not decode as a `RoomOp` (test
+- **Sync is gated by peer, ingest is not.** p2panda's sync block list (restrictive mode,
+  `allow_topic`) is checked in `p2panda-net`'s `SyncHooks::after_handshake`
+  (`sync/authoriser.rs`), for incoming and outgoing sessions alike; the mode is global, so
+  knock topics use ephemeral gossip instead. Ingest has no author filter (upstream TODO
+  "check that this message is a part of our topic"): whatever an allowed peer sends is
+  stored. The node layer drops operations whose log id does not belong to the room's topic and
+  operations that do not decode as a `RoomOp` (test
   `node::tests::undecodable_operations_are_not_delivered`); they still take space in
   `p2panda.db`.
+- **Ephemeral streams in 0.8.2** stop waking their reader after an undecodable message;
+  `node/knock.rs` polls them every second as a workaround.
 - Removing p2panda-spaces removed its quadratic per-operation cost (the space state blob
   holding every encrypted message, rewritten on each operation); publishing no longer slows
-  down as a room's history grows. Files no longer go through the logs at all (only their
-  offers do), so the old 4 MiB cap is gone.
+  down as a room's history grows. Files never go through the logs (only their offers do).
 
 ## Measurements (localhost, mDNS, no relay, debug build)
 
 | what | time |
 |---|---|
 | send → `recv` on the other daemon | 80–115 ms |
-| 600 KiB file: send / fetched by a member | 0.3 s / 0.9–1.2 s |
-| 20 MiB file: send (encrypt + store + offer) / offer received / fetched / `file save` | 6.1 s / 6.2 s / 7.1 s / 6.4 s |
+| 20 MiB file: send (hash + offer) / offer received / `file save` (fetch + verify + write) | 0.16 s / 0.21 s / 0.85 s |
 
-Debug builds spend nearly all of the 20 MiB time in unoptimised ChaCha20-Poly1305 (encrypting
-at send, decrypting at save); the transfer itself took under a second.
+The 20 MiB numbers are one run of the ignored `measure_large_file_transfer`; `file save` of
+smaller files shows in the `TIMING` lines of `tests/files.rs`.
 
 Measured by the `TIMING` lines of `cargo test -- --nocapture` (ignored measurements:
 `cargo test --test rooms --test files -- --ignored --nocapture`).
@@ -337,5 +372,6 @@ Integration tests are hermetic: `ATCH_RELAY=none`, a random `ATCH_NETWORK` per t
 found over mDNS on localhost (how p2panda's own tests connect nodes). They need multicast on
 the loopback/LAN interface, so they do not run inside the Nix build sandbox.
 
-Future work: rotating fallback keys / one-time keys, removal epochs, offers naming other
-members that fetched a file as providers, blob garbage collection, multi-device identities.
+Future work: rotating fallback keys / one-time keys, removal epochs, access control on the
+blobs endpoint (serve a hash only to the room's current members), revoking a removed member at
+the transport, pruning `blobs/` of offers whose files are gone, multi-device identities.

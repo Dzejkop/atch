@@ -99,18 +99,15 @@ async fn run(client: &Client, effect: Effect) -> Action {
         ),
         // Terminal output belongs to the UI loop, which handles this itself.
         Effect::Copy(_) => Action::Failed("clipboard copy is not an RPC".into()),
-        Effect::Save { message, path } => {
-            let target = path.map_or_else(std::env::current_dir, Ok);
-            match target.and_then(|p| std::path::absolute(&p)) {
-                Ok(target) => done(
-                    client
-                        .file_save(&message, target, None)
-                        .await
-                        .map(Outcome::Saved),
-                ),
-                Err(err) => Action::Failed(format!("save: {err}")),
-            }
-        }
+        Effect::Save { message, path } => match std::path::absolute(&path) {
+            Ok(target) => done(
+                client
+                    .file_save(&message, target, None)
+                    .await
+                    .map(Outcome::Saved),
+            ),
+            Err(err) => Action::Failed(format!("save: {err}")),
+        },
     }
 }
 

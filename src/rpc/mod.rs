@@ -101,8 +101,8 @@ pub enum Request {
         limit: u32,
         before: Option<String>,
     },
-    /// Decrypt a file to `out` (an absolute file path, or a directory to put it in). If its
-    /// content is not here yet, fetch it first, waiting up to `timeout_ms`.
+    /// Fetch a received file from its sender to `out` (an absolute file path, or a directory to
+    /// put it in), waiting up to `timeout_ms`.
     FileSave {
         message: String,
         out: PathBuf,

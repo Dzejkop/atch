@@ -1,6 +1,6 @@
-//! atch's own SQLite database (`atch.db`): rooms, members, decrypted messages, offered files and
-//! local-only state (invites, read flags, file fetch status), plus the encryption state that
-//! goes with them:
+//! atch's own SQLite database (`atch.db`): rooms, members, decrypted messages, file offers (never
+//! file content) and local-only state (invites, read flags), plus the encryption state that goes
+//! with them:
 //! Olm sessions, which operations have been processed, operations parked until their author's
 //! membership is known, and our own messages not yet published.
 //!
@@ -116,17 +116,14 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (read, room_id, seq);
 CREATE INDEX IF NOT EXISTS messages_room ON messages (room_id, seq);
 
--- The file a message offers: its encrypted content's blob (hex BLAKE3 of the ciphertext), the
--- content key, the provider to fetch it from (CBOR `wire::BlobProvider`) and how far fetching
--- got (`model::FileStatus`).
+-- The file a message offers: its content's hash (hex BLAKE3) and the provider to fetch it from
+-- (CBOR `wire::BlobProvider`).
 CREATE TABLE IF NOT EXISTS files (
     message_id TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
     size       INTEGER NOT NULL,
     blob       TEXT NOT NULL,
-    key        BLOB NOT NULL,
-    provider   BLOB NOT NULL,
-    status     TEXT NOT NULL
+    provider   BLOB NOT NULL
 );
 
 -- Invites minted by this node; `id` is the knock topic derived from the invite's secret.

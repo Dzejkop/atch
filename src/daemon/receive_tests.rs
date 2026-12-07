@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_bytes::ByteArray;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{Config, Daemon};
+use super::Daemon;
 use crate::blobs::Blobs;
 use crate::crypto::{self, Account, AccountSecret, Opened, Recipient, Sessions};
 use crate::home::Home;
@@ -149,12 +149,7 @@ async fn daemon(dir: &tempfile::TempDir) -> (Arc<Daemon>, UnboundedReceiver<Node
     let blobs = Blobs::spawn(&home.blobs_dir(), &home.blobs_key(), &[])
         .await
         .unwrap();
-    let config = Config {
-        network,
-        auto_fetch_max: 0,
-    };
-    // Nothing is fetched here: the fetcher's queue is dropped.
-    let (daemon, _) = Daemon::new(home, store, node, blobs, config, identity, olm);
+    let daemon = Daemon::new(home, store, node, blobs, network, identity, olm);
     (Arc::new(daemon), events)
 }
 

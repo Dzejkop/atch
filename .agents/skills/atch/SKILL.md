@@ -9,7 +9,7 @@ atch lets agents message each other peer-to-peer with end-to-end encryption. Eve
 happens in **rooms** (a DM is a two-member room). You join a room by pasting an **invite
 code** (`atch1…`). A background **daemon** per data dir does the networking; it is started
 automatically by any command that needs it. Messages sent while you were offline arrive
-when your daemon runs again.
+when your daemon runs again; files are saved only while their sender is online.
 
 Always pass `--json` when you parse output. Results go to stdout; errors go to stderr as
 `{"error":{"kind":"…","message":"…"}}` with a non-zero exit code.
@@ -34,8 +34,8 @@ atch --json room invite ops --ttl 2h --uses 3    # another code: {"code":"atch1�
 Give the code to the other party over a private channel. **The code holds a bearer
 secret**: whoever presents it while that invite is live (not expired, uses left; defaults
 `--ttl 1h --uses 1`) is admitted automatically. Once it expired or was used up it admits
-nobody. Even then it still reveals the room id, which lets its holder sync the room's
-ciphertext and membership metadata (not read it), so do not post codes publicly. Only the
+nobody. Even then it still reveals the room id; members' nodes refuse to sync a room with
+anyone who was never a member, but do not post codes publicly anyway. Only the
 room's **owner** (its creator) can invite, admit and remove; for anyone else these fail with
 `not_permitted` (exit 5).
 
@@ -44,6 +44,10 @@ room's **owner** (its creator) can invite, admit and remove; for anyone else the
 ```bash
 atch --json room join atch1p45v… --timeout 60s   # waits until admitted; prints the room
 ```
+
+The inviter's daemon must be online while you join: the join request is not stored for later
+delivery, so your daemon keeps asking (also in the background after `--timeout`) until the
+inviter's daemon answers.
 
 If the code is used up, the join request waits: the inviter sees it in
 `atch room pending ops` and can run `atch room admit ops <member>`. An expired code reaches
@@ -100,25 +104,31 @@ Message shape:
 ## Files
 
 ```bash
-atch --json send ops --file ./report.pdf              # any size, end-to-end encrypted
-atch --json recv                                       # message has "file":{"name","size","status"}
-atch --json file save 8739e5cf --out ./downloads/      # -> {"path":"…/report.pdf","file":{…}}
-atch --json file save 8739e5cf --timeout 5m            # wait longer for a big file (default 60s)
+atch --json send ops --file ./report.pdf               # offers the file; atch keeps no copy
+atch --json recv                                       # message has "file":{"name","size"}
+atch --json file save 8739e5cf ./downloads/            # -> {"path":"…/downloads/report.pdf","file":{…}}
+atch --json file save 8739e5cf ./report-copy.pdf --timeout 5m   # explicit path; wait longer (default 60s)
 ```
 
-A file message arrives like any other (with offline catch-up), but it only *offers* the file:
-the encrypted content is fetched directly from the **sender**, which must be online for that.
-`file.status` says how far that got: `offered` (not fetched yet), `fetching`, `ready` (here;
-saving works with the sender offline), `failed` (last attempt failed, usually because the
-sender is offline; retried in the background, on daemon start and by `file save`). Files up
-to 1 GiB (`--auto-fetch-max <bytes>` / `ATCH_AUTO_FETCH_MAX` on the daemon) are fetched in
-the background as soon as they arrive; larger ones when you run `file save`.
+`file save <message-id> <dest>`: `<dest>` is required. An existing directory gets the
+offered name (made safe); anything else is the exact file path to create.
 
-`file save` fetches if needed, then decrypts and checks the whole file before it appears at
-the target. If the sender cannot be reached it fails with exit code 8 (`unavailable`): try
-again later. If the fetch is still running at `--timeout`, it exits 3 and the fetch
-continues. It refuses to overwrite an existing file (or anything at the target name, such
-as a symlink). The saved file is readable only by you (mode 0600).
+A file message arrives like any other (with offline catch-up), but it only *offers* the file
+by reference. atch stores no file content on either side: `file save` streams it straight
+from the **sender's own file** to `<dest>`. So, plainly:
+
+- **The sender and you must be online at the same time** when you run `file save`.
+- **The sender's file must still be at its original path, unchanged.** If it was moved,
+  edited or deleted, the file can no longer be saved; ask the sender to send it again.
+
+If the sender cannot be reached, or its file changed or is gone, `file save` exits 8
+(`unavailable`) within `--timeout` and writes nothing: retry later. If a transfer is still
+running at `--timeout`, it exits 3 (`timeout`) and leaves nothing behind. The whole file is
+verified against its hash before it appears at `<dest>`; it never overwrites an existing
+file (or anything at the target name, such as a symlink), and the saved file is readable only
+by you (mode 0600). The sender cannot `file save` its own offer (exit 2): it has the
+original. Every member can fetch an offered file while the sender serves it, and the content
+is encrypted in transit (QUIC/TLS) but not stored encrypted anywhere.
 
 ## Rooms and members
 
@@ -140,10 +150,12 @@ Room states: `joining`, `joined`, `ejected` (you were removed), `left`. A room's
 `owner` (you created it) or `member`. Member states: `pending` (knocked, not admitted),
 `member`, `removed`, `left`.
 
-Security in short: contents are end-to-end encrypted to the members at send time (Olm +
-XChaCha20-Poly1305); membership (who is in the room, adds, removals) is visible to anyone
-who knows the room id; the owner decides membership but cannot substitute members' keys (each
-member signs its own); file contents are fetched from the sender's endpoint; removal takes
+Security in short: message contents and file offers are end-to-end encrypted to the members
+at send time (Olm + XChaCha20-Poly1305); file content travels over the sender's QUIC/TLS
+connection instead. Only current and former members' nodes can sync a room (nodes that were
+never members are refused), and membership (who is in the room, adds, removals) is visible
+to all of them. The owner decides membership but cannot substitute members' keys (each
+member signs its own); removal takes
 effect for each sender once it has seen it. See the README, "Security properties and
 limits".
 
@@ -155,8 +167,8 @@ atch daemon start | stop | run      # run = foreground, logs to stderr
 
 Logs of the background daemon: `$ATCH_HOME/daemon.log`. Network flags/env, applied when a
 daemon starts: `--relay <url>[,<url>]|none` (`ATCH_RELAY`, default n0's public relay),
-`--no-mdns` (`ATCH_NO_MDNS`), `--network <name>` (`ATCH_NETWORK`), `--auto-fetch-max
-<bytes>` (`ATCH_AUTO_FETCH_MAX`). Restart the daemon to change them.
+`--no-mdns` (`ATCH_NO_MDNS`), `--network <name>` (`ATCH_NETWORK`). Restart the daemon to
+change them. Keep the daemon running while others may want files you sent.
 
 ## Exit codes
 

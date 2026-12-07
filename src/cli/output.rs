@@ -89,12 +89,7 @@ pub fn message_line(message: &Message) -> String {
     };
     let mut body = String::new();
     if let Some(file) = &message.file {
-        body.push_str(&format!(
-            "[file {} {} bytes, {}] ",
-            file.name,
-            file.size,
-            file.status.as_str()
-        ));
+        body.push_str(&format!("[file {} {} bytes] ", file.name, file.size));
     }
     if let Some(text) = &message.text {
         body.push_str(text);

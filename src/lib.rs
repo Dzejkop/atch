@@ -11,14 +11,14 @@
 //! - [`daemon`]: long-running process owning the node and the database.
 //! - [`node`]: the p2panda boundary, a plain transport of room operations; no p2panda type
 //!   escapes this module.
-//! - [`blobs`]: the iroh-blobs boundary, where encrypted file contents are stored and fetched
-//!   from their sender; no iroh type escapes this module.
+//! - [`blobs`]: the iroh-blobs boundary, where we serve the files we offer (from where they
+//!   are) and fetch others' from their sender; no iroh type escapes this module.
 //! - [`crypto`]: end-to-end encryption with Olm sessions; the only user of `vodozemac`.
 //! - [`membership`]: the rules that turn the owner's operations into a member list.
 //! - [`store`]: atch's own SQLite database.
 //! - [`model`], [`ids`]: domain types shared by all of the above.
 //! - [`wire`], [`files`], [`invite`], [`identity`], [`resolve`], [`home`]: the room operation
-//!   format, file content encryption, invite codes, the secret keys, target resolution and data-dir
+//!   format, file offer rules, invite codes, the secret keys, target resolution and data-dir
 //!   layout.
 
 pub mod blobs;

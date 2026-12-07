@@ -129,6 +129,20 @@ impl Store {
         }
         Ok(members)
     }
+
+    /// Everyone ever added to `room` (members, and those removed or gone since), not people
+    /// who only knocked.
+    pub async fn admitted(&self, room: RoomId) -> Result<Vec<MemberId>, StoreError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT member_id FROM members WHERE room_id = ? AND generation IS NOT NULL",
+        )
+        .bind(room.to_hex())
+        .fetch_all(&self.pool)
+        .await?;
+        ids.into_iter()
+            .map(|id| parse("members.member_id", id))
+            .collect()
+    }
 }
 
 impl Tx {
