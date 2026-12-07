@@ -20,7 +20,6 @@ use atch::{
         Daemon, DaemonConfig,
         net::{RelaySetting, deliver},
         protocol::{Draft, MessageBody},
-        rooms::SYNC_MAX_ENTRIES,
         rpc::bind_socket,
     },
     db::Db,
@@ -37,7 +36,6 @@ use atch::{
     },
     paths::Paths,
     room::RoomTicket,
-    sync::{SyncFrame, VersionVector, Watermark},
 };
 use iroh_tickets::endpoint::EndpointTicket;
 
@@ -1287,7 +1285,7 @@ async fn recv_room_until(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_room_message_reaches_both_members_over_direct_sync() {
+async fn a_room_message_reaches_both_members_over_gossip() {
     let a = make_node("a").await;
     let b = make_node("b").await;
     let a_daemon = start(&a, loopback()).await;
@@ -1329,82 +1327,18 @@ async fn a_room_message_reaches_both_members_over_direct_sync() {
     );
     assert_eq!(received[0].sender_id, a_id.peer_id);
 
-    // Replaying an entry from direct sync must not duplicate the stored log.
+    // Gossip deduplicates on the content-addressed id, so the log holds one row.
     let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-    let entries = b_db
-        .room_entries_above(room.id, a_id.peer_id, 0)
-        .await
-        .expect("entries");
-    assert_eq!(entries.len(), 1, "delivered once, stored once");
-    assert_eq!(entries[0].body, "hello room", "the log stores plaintext");
-    assert!(
-        b_db.store_room_entry(&entries[0])
-            .await
-            .expect("replay")
-            .is_none(),
-        "a replayed entry must not store a second row"
-    );
+    let count = b_db.room_entry_count(room.id).await.expect("count");
     b_db.shutdown().await;
+    assert_eq!(count, 1, "delivered once, stored once");
 
     a_daemon.shutdown().await;
     b_daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_offline_member_catches_up_over_the_log() {
-    let a = make_node("a").await;
-    let b = make_node("b").await;
-    let a_daemon = start(&a, loopback()).await;
-    let b_daemon = start(&b, loopback()).await;
-
-    let mut ca = client(&a).await;
-    let mut cb = client(&b).await;
-    let _a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
-    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
-
-    let _room = create_room(&mut ca, "general").await;
-    invite(&mut ca, "general", "bob").await;
-    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
-
-    // B goes away entirely: no direct sync.
-    let b_port = loopback_port(&b_id.ticket);
-    b_daemon.shutdown().await;
-
-    // A keeps writing into the log while B is offline.
-    for body in ["while you were away", "still here"] {
-        let _: SendResult = ca
-            .call(
-                Method::Send,
-                SendParams {
-                    target: Target::Room(RoomName::parse("general").unwrap()),
-                    body: body.into(),
-                },
-            )
-            .await
-            .expect("send while offline");
-    }
-
-    // B returns on the same port; the log sync pulls both entries.
-    let b_daemon = start_on(&b, b_port).await;
-    let mut cb = client(&b).await;
-    let received = recv_room_until(&mut cb, "general", 2, Duration::from_secs(30)).await;
-    let bodies: Vec<&str> = received.iter().map(|m| m.body.as_str()).collect();
-    assert_eq!(
-        bodies.len(),
-        2,
-        "the offline member must catch up from the log: {bodies:?}"
-    );
-    assert!(bodies.contains(&"while you were away"));
-    assert!(bodies.contains(&"still here"));
-
-    a_daemon.shutdown().await;
-    b_daemon.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_non_member_cannot_read_the_room() {
+async fn a_non_member_has_no_room() {
     let a = make_node("a").await;
     let b = make_node("b").await;
     let c = make_node("c").await;
@@ -1415,13 +1349,13 @@ async fn a_non_member_cannot_read_the_room() {
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
     let mut cc = client(&c).await;
-    let a_id = identity(&mut ca).await;
+    let _a_id = identity(&mut ca).await;
     let _b_id = identity(&mut cb).await;
     let _c_id = identity(&mut cc).await;
     connect(&mut ca, &mut cb, (Some("bob"), Some("alice"))).await;
     connect(&mut ca, &mut cc, (Some("carol"), Some("alice"))).await;
 
-    let room = create_room(&mut ca, "general").await;
+    let _room = create_room(&mut ca, "general").await;
     invite(&mut ca, "general", "bob").await;
     wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
 
@@ -1436,7 +1370,7 @@ async fn a_non_member_cannot_read_the_room() {
         .await
         .expect("send");
 
-    // C never installed the room, so it cannot even address it.
+    // C was never invited, so it holds no room record and cannot address it.
     let error = cc
         .call::<_, RoomResult>(
             Method::RoomShow,
@@ -1447,45 +1381,11 @@ async fn a_non_member_cannot_read_the_room() {
         .await
         .expect_err("a non-member has no such room");
     assert_eq!(error.as_rpc().unwrap().kind, ErrorKind::NotFound);
+    assert!(
+        room_list(&mut cc).await.is_empty(),
+        "a non-member lists no rooms"
+    );
 
-    // Even as a trusted peer, C cannot pull the room's log: the sync handler
-    // refuses a non-member.
-    let connection = c_daemon
-        .endpoint()
-        .connect(a_id.ticket.clone(), atch::sync::ALPN)
-        .await
-        .expect("dial the sync ALPN");
-    let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-    let hello = serde_json::to_vec(&SyncFrame::Hello {
-        v: 1,
-        room_id: room.id,
-        vector: VersionVector::new(),
-    })
-    .unwrap();
-    let mut framed = (hello.len() as u32).to_be_bytes().to_vec();
-    framed.extend_from_slice(&hello);
-    send.write_all(&framed).await.expect("write hello");
-    let _ = send.finish();
-
-    let mut header = [0u8; 4];
-    match tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut header)).await {
-        // A closed the stream without answering: nothing leaked.
-        Ok(Err(_)) => {}
-        Err(_) => panic!("the sync handler neither answered nor closed"),
-        Ok(Ok(_)) => {
-            let len = u32::from_be_bytes(header) as usize;
-            let mut body = vec![0u8; len];
-            recv.read_exact(&mut body).await.expect("read the frame");
-            let frame: SyncFrame = serde_json::from_slice(&body).expect("a sync frame");
-            assert!(
-                !matches!(frame, SyncFrame::Entries { .. }),
-                "a non-member must never receive log entries: {frame:?}"
-            );
-        }
-    }
-
-    // Plaintext entries are protected by membership checks on the sync path,
-    // not by a shared decryption key.
     a_daemon.shutdown().await;
     b_daemon.shutdown().await;
     c_daemon.shutdown().await;
@@ -1535,150 +1435,16 @@ async fn room_show_and_list_only_expose_local_rooms() {
     b_daemon.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_interior_gap_in_the_log_is_detected_and_backfilled() {
-    let a = make_node("a").await;
-    let b = make_node("b").await;
-    let a_daemon = start(&a, loopback()).await;
-    let b_daemon = start(&b, loopback()).await;
-
-    let mut ca = client(&a).await;
-    let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
-    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
-
-    let room = create_room(&mut ca, "general").await;
-    invite(&mut ca, "general", "bob").await;
-    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
-
-    let b_port = loopback_port(&b_id.ticket);
-    b_daemon.shutdown().await;
-
-    // A writes three entries, numbered 1..3 for the author.
-    for body in ["one", "two", "three"] {
-        let _: SendResult = ca
-            .call(
-                Method::Send,
-                SendParams {
-                    target: Target::Room(RoomName::parse("general").unwrap()),
-                    body: body.into(),
-                },
-            )
-            .await
-            .expect("send");
-    }
-
-    // Give B only entries 1 and 3: the interior gap at 2 must stall the watermark
-    // while the observed maximum still records 3.
-    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
-    let entries = a_db
-        .room_entries_above(room.id, a_id.peer_id, 0)
-        .await
-        .expect("A's entries");
-    assert_eq!(entries.len(), 3);
-    a_db.shutdown().await;
-
-    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-    b_db.store_room_entry(&entries[0]).await.expect("store 1");
-    assert!(
-        b_db.store_room_entry(&entries[2])
-            .await
-            .expect("store 3")
-            .is_some()
-    );
-    let watermark = b_db
-        .room_watermark(room.id, a_id.peer_id)
-        .await
-        .expect("watermark");
-    assert_eq!(
-        watermark.contiguous, 1,
-        "the gap at 2 must stall the watermark"
-    );
-    assert_eq!(
-        watermark.observed_max, 3,
-        "but the high-water mark is visible"
-    );
-    b_db.shutdown().await;
-
-    // B returns; the next sync sees watermark 1, asks for entries above it, and
-    // fills the gap.
-    let b_daemon = start_on(&b, b_port).await;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let filled = loop {
-        let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-        let watermark = b_db
-            .room_watermark(room.id, a_id.peer_id)
-            .await
-            .expect("watermark");
-        let count = b_db
-            .room_entries_above(room.id, a_id.peer_id, 0)
-            .await
-            .expect("entries")
-            .len();
-        b_db.shutdown().await;
-        if watermark.contiguous == 3 && count == 3 {
-            break watermark;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the gap was never backfilled: {watermark:?}, {count} entries"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(filled.observed_max, 3);
-
-    a_daemon.shutdown().await;
-    b_daemon.shutdown().await;
-}
-
-// ---------------------------------------------------------------------------
-// Sync wire helpers
-// ---------------------------------------------------------------------------
-
-/// Writes one length-delimited JSON frame on an iroh stream, best effort.
-async fn write_sync_frame(send: &mut iroh::endpoint::SendStream, frame: &SyncFrame) {
-    let bytes = serde_json::to_vec(frame).expect("encode a sync frame");
-    let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
-    framed.extend_from_slice(&bytes);
-    let _ = send.write_all(&framed).await;
-}
-
-/// Reads one length-delimited JSON frame from an iroh stream.
-async fn read_sync_frame(recv: &mut iroh::endpoint::RecvStream) -> SyncFrame {
-    let mut header = [0u8; 4];
-    recv.read_exact(&mut header)
-        .await
-        .expect("read a frame header");
-    let len = u32::from_be_bytes(header) as usize;
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await.expect("read a frame");
-    serde_json::from_slice(&body).expect("decode a sync frame")
-}
-
-/// Reads frames until `Done`, returning every entry an `Entries` frame carried.
-async fn collect_sync_entries(recv: &mut iroh::endpoint::RecvStream) -> Vec<Message> {
-    let mut entries = Vec::new();
-    loop {
-        match read_sync_frame(recv).await {
-            SyncFrame::Vector { .. } => {}
-            SyncFrame::Entries { entries: frame, .. } => entries.extend(frame),
-            SyncFrame::Done => return entries,
-            other => panic!("unexpected sync frame: {other:?}"),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Regression tests for the adversarial review
 // ---------------------------------------------------------------------------
 
-/// Finding 1: a member cannot forge an entry attributed to another author on
-/// the sync path, even though room entries are plaintext.
+/// Finding 1: a member cannot forge an entry attributed to another author, even
+/// though room entries are plaintext; gossip delivery is gated by the envelope
+/// signature.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
+async fn a_forged_room_entry_on_the_topic_is_rejected() {
     let a = make_node("a").await;
     let b = make_node("b").await;
     let a_daemon = start(&a, loopback()).await;
@@ -1696,9 +1462,7 @@ async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
     wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
 
     // B signs a plaintext entry with its own key while claiming A as author.
-    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-    let b_secret = b_db.identity().await.unwrap().unwrap().secret_key;
-    let lamport = 999u64;
+    let b_secret = b_daemon.identity().secret_key.clone();
     let forged = Draft::new(
         a_id.peer_id,
         a_id.peer_id,
@@ -1708,65 +1472,65 @@ async fn a_forged_sync_entry_is_rejected_and_leaves_the_log_unchanged() {
             body: "forged".into(),
             blob_hash: None,
         },
-        lamport,
+        999,
         Timestamp::now(),
         Nonce::generate().unwrap(),
     )
-    .seal(&b_secret)
-    .to_message();
-    b_db.shutdown().await;
+    .seal(&b_secret);
+    let bytes = serde_json::to_vec(&forged).expect("encode the forgery");
+
+    // Inject it straight onto A's room topic, as a hostile neighbour would.
+    broadcast_on_topic(&a_daemon, room.id, bytes).await;
 
     let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
-    let before = a_db
-        .room_entries_above(room.id, a_id.peer_id, 0)
-        .await
-        .unwrap()
-        .len();
+    let stored = a_db.room_entry_count(room.id).await.expect("count");
     a_db.shutdown().await;
-
-    // Push the forgery into A's sync responder as B (a trusted member).
-    let connection = b_daemon
-        .endpoint()
-        .connect(a_id.ticket.clone(), atch::sync::ALPN)
-        .await
-        .expect("dial the sync ALPN");
-    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-    write_sync_frame(
-        &mut send,
-        &SyncFrame::Hello {
-            v: 1,
-            room_id: room.id,
-            vector: VersionVector::new(),
-        },
-    )
-    .await;
-    write_sync_frame(
-        &mut send,
-        &SyncFrame::Entries {
-            sender: a_id.peer_id,
-            entries: vec![forged],
-        },
-    )
-    .await;
-    write_sync_frame(&mut send, &SyncFrame::Done).await;
-    let _ = send.finish();
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let a_db = Db::open(a.paths.db_file()).await.expect("reopen A's db");
-    let after = a_db
-        .room_entries_above(room.id, a_id.peer_id, 0)
-        .await
-        .unwrap();
-    a_db.shutdown().await;
-    assert_eq!(before, after.len(), "a forged entry must not be stored");
-    assert!(
-        !after.iter().any(|entry| entry.lamport == lamport),
-        "the forged entry must not be in the log"
-    );
+    assert_eq!(stored, 0, "a forged entry must not be stored");
 
     a_daemon.shutdown().await;
     b_daemon.shutdown().await;
+}
+
+/// Joins a room's gossip topic from a throwaway endpoint and broadcasts `bytes`,
+/// as an arbitrary neighbour would.
+async fn broadcast_on_topic(target: &Daemon, room_id: atch::model::RoomId, bytes: Vec<u8>) {
+    use iroh::{
+        Endpoint, RelayMode,
+        address_lookup::memory::MemoryLookup,
+        endpoint::{NetReportConfig, presets},
+        protocol::Router,
+    };
+
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .bind()
+        .await
+        .expect("bind the injecting endpoint");
+    let lookup = MemoryLookup::new();
+    lookup.add_endpoint_info(target.endpoint().addr());
+    endpoint
+        .address_lookup()
+        .expect("address lookup")
+        .add(lookup);
+    let gossip = iroh_gossip::net::Gossip::builder()
+        .max_message_size(atch::daemon::rooms::MAX_MESSAGE_SIZE)
+        .spawn(endpoint.clone());
+    let router = Router::builder(endpoint)
+        .accept(iroh_gossip::ALPN, gossip.clone())
+        .spawn();
+    let topic = gossip
+        .subscribe(
+            iroh_gossip::TopicId::from_bytes(*room_id.as_bytes()),
+            vec![target.endpoint().id()],
+        )
+        .await
+        .expect("subscribe to the room topic");
+    let (sender, _receiver) = topic.split();
+    sender.broadcast(bytes.into()).await.expect("broadcast");
+    // Let the message propagate before we tear the injector down.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    router.shutdown().await.ok();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1877,10 +1641,10 @@ async fn room_join_does_not_require_the_inviter_to_be_accepted() {
     b_daemon.shutdown().await;
 }
 
-/// Finding 3: a node that leaves a room stops serving and syncing it, so it
-/// receives nothing further.
+/// Finding 3: a node that leaves a room leaves its topic, so it stores nothing
+/// further.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn leaving_a_room_stops_serving_and_syncing_it() {
+async fn leaving_a_room_stops_syncing_it() {
     let a = make_node("a").await;
     let b = make_node("b").await;
     let a_daemon = start(&a, loopback()).await;
@@ -1888,8 +1652,8 @@ async fn leaving_a_room_stops_serving_and_syncing_it() {
 
     let mut ca = client(&a).await;
     let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
+    let _a_id = identity(&mut ca).await;
+    let _b_id = identity(&mut cb).await;
     connect(&mut ca, &mut cb, (Some("bob"), None)).await;
     connect(&mut cb, &mut ca, (Some("alice"), None)).await;
 
@@ -1945,42 +1709,9 @@ async fn leaving_a_room_stops_serving_and_syncing_it() {
         .await
         .expect("send");
 
-    // Read A's entries and push them into B's responder as A would.
-    let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
-    let entries = a_db
-        .room_entries_above(room.id, a_id.peer_id, 0)
-        .await
-        .expect("A's entries");
-    assert_eq!(entries.len(), 2);
-    a_db.shutdown().await;
-
-    let connection = a_daemon
-        .endpoint()
-        .connect(b_id.ticket.clone(), atch::sync::ALPN)
-        .await
-        .expect("dial the sync ALPN");
-    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-    write_sync_frame(
-        &mut send,
-        &SyncFrame::Hello {
-            v: 1,
-            room_id: room.id,
-            vector: VersionVector::new(),
-        },
-    )
-    .await;
-    write_sync_frame(
-        &mut send,
-        &SyncFrame::Entries {
-            sender: a_id.peer_id,
-            entries,
-        },
-    )
-    .await;
-    write_sync_frame(&mut send, &SyncFrame::Done).await;
-    let _ = send.finish();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
+    // B left the topic, so the new entry must never reach its store. Give
+    // gossip a generous window to prove the negative.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
     let count = b_db.room_entry_count(room.id).await.expect("count");
     b_db.shutdown().await;
@@ -1993,234 +1724,3 @@ async fn leaving_a_room_stops_serving_and_syncing_it() {
     b_daemon.shutdown().await;
 }
 
-/// Finding 4: an author's suffix larger than one frame is chunked, so a
-/// returning member still catches up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_large_log_suffix_is_chunked_and_still_catches_up() {
-    let a = make_node("a").await;
-    let b = make_node("b").await;
-    let a_daemon = start(&a, loopback()).await;
-    let b_daemon = start(&b, loopback()).await;
-
-    let mut ca = client(&a).await;
-    let mut cb = client(&b).await;
-    let _a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
-    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
-
-    let _room = create_room(&mut ca, "general").await;
-    invite(&mut ca, "general", "bob").await;
-    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
-
-    let b_port = loopback_port(&b_id.ticket);
-    b_daemon.shutdown().await;
-
-    // Three large plaintext bodies exceed the sync frame budget together,
-    // so the responder must split them across frames.
-    let mut expected = Vec::new();
-    for index in 0..3 {
-        let body = format!("{index}:{}", "x".repeat(400_000));
-        let _: SendResult = ca
-            .call(
-                Method::Send,
-                SendParams {
-                    target: Target::Room(RoomName::parse("general").unwrap()),
-                    body: body.clone(),
-                },
-            )
-            .await
-            .expect("send a large body");
-        expected.push(body);
-    }
-    expected.sort();
-
-    let b_daemon = start_on(&b, b_port).await;
-    let mut cb = client(&b).await;
-
-    // Wait over RPC (not by reopening the daemon's database, which contends
-    // with its writes) for every chunked entry to arrive.
-    let received =
-        recv_room_until(&mut cb, "general", expected.len(), Duration::from_secs(60)).await;
-    let mut bodies: Vec<String> = received
-        .iter()
-        .map(|message| message.body.clone())
-        .collect();
-    bodies.sort();
-    assert_eq!(bodies, expected, "every chunked entry arrived intact");
-
-    a_daemon.shutdown().await;
-    b_daemon.shutdown().await;
-}
-
-/// Finding 5: the responder caps how much one exchange may store.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sync_flood_is_capped() {
-    let a = make_node("a").await;
-    let b = make_node("b").await;
-    let a_daemon = start(&a, loopback()).await;
-    let b_daemon = start(&b, loopback()).await;
-
-    let mut ca = client(&a).await;
-    let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let b_id = identity(&mut cb).await;
-    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
-    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
-
-    let room = create_room(&mut ca, "general").await;
-    invite(&mut ca, "general", "bob").await;
-    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
-
-    let b_db = Db::open(b.paths.db_file()).await.expect("open B's db");
-    let b_secret = b_db.identity().await.unwrap().unwrap().secret_key;
-    b_db.shutdown().await;
-
-    // B signs one entry per Lamport counter, more than the cap allows.
-    let total = SYNC_MAX_ENTRIES + 200;
-    let entries: Vec<Message> = (1..=total as u64)
-        .map(|lamport| {
-            Draft::new(
-                b_id.peer_id,
-                b_id.peer_id,
-                Channel::Room { room_id: room.id },
-                MessageBody {
-                    kind: MessageKind::Text,
-                    body: "flood".into(),
-                    blob_hash: None,
-                },
-                lamport,
-                Timestamp::now(),
-                Nonce::generate().unwrap(),
-            )
-            .seal(&b_secret)
-            .to_message()
-        })
-        .collect();
-
-    let connection = b_daemon
-        .endpoint()
-        .connect(a_id.ticket.clone(), atch::sync::ALPN)
-        .await
-        .expect("dial the sync ALPN");
-    let (mut send, _recv) = connection.open_bi().await.expect("open a stream");
-    write_sync_frame(
-        &mut send,
-        &SyncFrame::Hello {
-            v: 1,
-            room_id: room.id,
-            vector: VersionVector::new(),
-        },
-    )
-    .await;
-    for chunk in entries.chunks(256) {
-        write_sync_frame(
-            &mut send,
-            &SyncFrame::Entries {
-                sender: b_id.peer_id,
-                entries: chunk.to_vec(),
-            },
-        )
-        .await;
-    }
-    write_sync_frame(&mut send, &SyncFrame::Done).await;
-    let _ = send.finish();
-
-    // Poll until the responder has stopped (it bails at the cap).
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let a_db = Db::open(a.paths.db_file()).await.expect("open A's db");
-        let count = a_db.room_entry_count(room.id).await.expect("count");
-        a_db.shutdown().await;
-        if count >= SYNC_MAX_ENTRIES as i64 {
-            assert_eq!(
-                count, SYNC_MAX_ENTRIES as i64,
-                "a flood must be bounded by the per-exchange cap"
-            );
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the flood never reached the cap: {count} stored"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    a_daemon.shutdown().await;
-    b_daemon.shutdown().await;
-}
-
-/// Finding 6: a peer with a gap is sent the hole but not the entry it reports
-/// as already held, so the suffix is not re-transferred forever.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_peer_with_a_gap_is_not_re_sent_the_entry_it_holds() {
-    let a = make_node("a").await;
-    let b = make_node("b").await;
-    let a_daemon = start(&a, loopback()).await;
-    let b_daemon = start(&b, loopback()).await;
-
-    let mut ca = client(&a).await;
-    let mut cb = client(&b).await;
-    let a_id = identity(&mut ca).await;
-    let _b_id = identity(&mut cb).await;
-    connect(&mut ca, &mut cb, (Some("bob"), None)).await;
-    connect(&mut cb, &mut ca, (Some("alice"), None)).await;
-
-    let room = create_room(&mut ca, "general").await;
-    invite(&mut ca, "general", "bob").await;
-    wait_for_room(&mut cb, "general", Duration::from_secs(20)).await;
-
-    for body in ["one", "two", "three"] {
-        let _: SendResult = ca
-            .call(
-                Method::Send,
-                SendParams {
-                    target: Target::Room(RoomName::parse("general").unwrap()),
-                    body: body.into(),
-                },
-            )
-            .await
-            .expect("send");
-    }
-
-    // As B, claim contiguous = 1 and observed_max = 3: B holds 1 and 3, with a
-    // hole at 2. Only the hole (2) may be sent back, never the held 3.
-    let mut vector = VersionVector::new();
-    vector.set(
-        a_id.peer_id,
-        Watermark {
-            contiguous: 1,
-            observed_max: 3,
-        },
-    );
-    let connection = b_daemon
-        .endpoint()
-        .connect(a_id.ticket.clone(), atch::sync::ALPN)
-        .await
-        .expect("dial the sync ALPN");
-    let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
-    write_sync_frame(
-        &mut send,
-        &SyncFrame::Hello {
-            v: 1,
-            room_id: room.id,
-            vector,
-        },
-    )
-    .await;
-    // We have no entries of our own: send `Done` so the responder can move on
-    // to streaming its entries to us.
-    write_sync_frame(&mut send, &SyncFrame::Done).await;
-    let _ = send.finish();
-
-    let sent = collect_sync_entries(&mut recv).await;
-    let lamports: Vec<u64> = sent.iter().map(|entry| entry.lamport).collect();
-    assert_eq!(
-        lamports,
-        vec![2],
-        "only the hole is sent, not the observed maximum the peer holds"
-    );
-
-    a_daemon.shutdown().await;
-    b_daemon.shutdown().await;
-}

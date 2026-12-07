@@ -74,7 +74,7 @@ pub struct RpcState {
     pub identity: Identity,
     /// The bound endpoint, used to build the advertised ticket.
     pub endpoint: Endpoint,
-    /// The room service: direct log sync and room installation.
+    /// The room service: gossip topics and room installation.
     pub rooms: Arc<Rooms>,
     /// When the daemon started.
     pub started: Instant,
@@ -429,7 +429,7 @@ async fn accept(state: &RpcState, request: &Request) -> Result<Value, RpcError> 
         .accept_peer(peer_id, None, Some(inviter.clone()))
         .await
         .map_err(internal)?;
-    // Keep the peer addressable for direct room sync when offline.
+    // Keep the peer addressable so gossip can bootstrap the room topic offline.
     state.rooms.remember_ticket(&inviter);
     // Prove we redeemed the invite, and hand back our own ticket so the inviter
     // can trust us and dial us: the token authorizes the trust, so the inviter

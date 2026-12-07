@@ -277,8 +277,7 @@ pub fn max_lamport(conn: &Connection) -> DbResult<u64> {
 /// The next Lamport counter an author should use for a room entry.
 ///
 /// Room entries are numbered per `(room, author)`, not globally, so each author's
-/// counters form a contiguous run from `1` — which is what makes the sync
-/// watermarks meaningful.
+/// counters form a per-author total order.
 pub fn next_room_lamport(conn: &Connection, room_id: RoomId, sender_id: PeerId) -> DbResult<u64> {
     let max: i64 = conn.query_row(
         "SELECT COALESCE(MAX(lamport), 0) FROM messages WHERE room_id = ?1 AND sender_id = ?2",
@@ -286,44 +285,6 @@ pub fn next_room_lamport(conn: &Connection, room_id: RoomId, sender_id: PeerId) 
         |row| row.get(0),
     )?;
     Ok(u64::try_from(max).unwrap_or(0).saturating_add(1))
-}
-
-/// The distinct authors with entries in a room.
-pub fn room_senders(conn: &Connection, room_id: RoomId) -> DbResult<Vec<PeerId>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT DISTINCT sender_id FROM messages WHERE room_id = ?1")?;
-    let mut rows = stmt.query(params![room_id.to_string()])?;
-    let mut senders = Vec::new();
-    while let Some(row) = rows.next()? {
-        let sender: String = row.get(0)?;
-        senders.push(decode("messages.sender_id", &sender)?);
-    }
-    Ok(senders)
-}
-
-/// One author's room entries with a Lamport counter above `above`, ascending.
-pub fn room_entries_above(
-    conn: &Connection,
-    room_id: RoomId,
-    sender_id: PeerId,
-    above: u64,
-) -> DbResult<Vec<Message>> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM messages
-         WHERE room_id = ?1 AND sender_id = ?2 AND lamport > ?3
-         ORDER BY lamport ASC"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params![
-        room_id.to_string(),
-        sender_id.to_string(),
-        above as i64,
-    ])?;
-    let mut messages = Vec::new();
-    while let Some(row) = rows.next()? {
-        messages.push(row_to_message(row)?);
-    }
-    Ok(messages)
 }
 
 /// How many entries a room holds.
@@ -428,22 +389,6 @@ impl Db {
     /// The next Lamport counter for an author's room entries.
     pub async fn next_room_lamport(&self, room_id: RoomId, sender_id: PeerId) -> DbResult<u64> {
         self.call(move |conn| next_room_lamport(conn, room_id, sender_id))
-            .await
-    }
-
-    /// The distinct authors with entries in a room.
-    pub async fn room_senders(&self, room_id: RoomId) -> DbResult<Vec<PeerId>> {
-        self.call(move |conn| room_senders(conn, room_id)).await
-    }
-
-    /// One author's room entries above a Lamport watermark, ascending.
-    pub async fn room_entries_above(
-        &self,
-        room_id: RoomId,
-        sender_id: PeerId,
-        above: u64,
-    ) -> DbResult<Vec<Message>> {
-        self.call(move |conn| room_entries_above(conn, room_id, sender_id, above))
             .await
     }
 

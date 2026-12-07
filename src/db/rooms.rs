@@ -1,16 +1,12 @@
-//! The `rooms`, `room_members` and `room_watermarks` tables.
+//! The `rooms` and `room_members` tables.
 //!
-//! Rooms exist in the schema from P0; P1 adds membership and the per-author
-//! Lamport watermarks the log sync uses. The message bodies themselves live in
-//! `messages` (see that module) so that the log never needed a separate table.
+//! A room is a local record plus its membership. Room message bodies live in
+//! `messages` (see that module) so the log never needed a separate table.
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 
 use super::{Db, DbError, DbResult, decode, decode_timestamp};
-use crate::{
-    model::{ChannelKey, Message, PeerId, Room, RoomId, RoomName, Timestamp},
-    sync::Watermark,
-};
+use crate::model::{ChannelKey, Message, PeerId, Room, RoomId, RoomName, Timestamp};
 
 const ROOM_COLUMNS: &str = "room_id, name, created_at";
 
@@ -121,107 +117,15 @@ fn row_to_room(row: &Row<'_>) -> DbResult<Room> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Room log watermarks
-// ---------------------------------------------------------------------------
-
-/// The watermark recorded for one author in a room.
-pub fn watermark(conn: &Connection, room_id: RoomId, peer_id: PeerId) -> DbResult<Watermark> {
-    let row = conn
-        .query_row(
-            "SELECT contiguous, observed_max FROM room_watermarks
-             WHERE room_id = ?1 AND peer_id = ?2",
-            params![room_id.to_string(), peer_id.to_string()],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    let Some((contiguous, observed_max)) = row else {
-        return Ok(Watermark::default());
-    };
-    Ok(Watermark {
-        contiguous: u64::try_from(contiguous).unwrap_or(0),
-        observed_max: u64::try_from(observed_max).unwrap_or(0),
-    })
-}
-
-/// Every author's watermark in a room, for a sync version vector.
-pub fn watermarks(conn: &Connection, room_id: RoomId) -> DbResult<Vec<(PeerId, Watermark)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT peer_id, contiguous, observed_max FROM room_watermarks WHERE room_id = ?1",
-    )?;
-    let mut rows = stmt.query(params![room_id.to_string()])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let peer: String = row.get(0)?;
-        out.push((
-            decode("room_watermarks.peer_id", &peer)?,
-            Watermark {
-                contiguous: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                observed_max: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-            },
-        ));
-    }
-    Ok(out)
-}
-
-/// Recomputes and stores the watermark for one author after an entry landed.
-///
-/// The contiguous run can only advance past a stored entry, so an interior gap
-/// stalls it while `observed_max` keeps growing; callers can then re-request the
-/// gap on the next sync.
-pub fn note_entry(
-    conn: &Connection,
-    room_id: RoomId,
-    peer_id: PeerId,
-    lamport: u64,
-) -> DbResult<Watermark> {
-    let mut stmt =
-        conn.prepare_cached("SELECT lamport FROM messages WHERE room_id = ?1 AND sender_id = ?2")?;
-    let mut rows = stmt.query(params![room_id.to_string(), peer_id.to_string()])?;
-    let mut present = Vec::new();
-    while let Some(row) = rows.next()? {
-        present.push(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0));
-    }
-    let previous = watermark(conn, room_id, peer_id)?;
-    let next = Watermark::after(&present, previous.observed_max.max(lamport));
-    store_watermark(conn, room_id, peer_id, next)?;
-    Ok(next)
-}
-
-fn store_watermark(
-    conn: &Connection,
-    room_id: RoomId,
-    peer_id: PeerId,
-    watermark: Watermark,
-) -> DbResult<()> {
-    conn.execute(
-        "INSERT INTO room_watermarks (room_id, peer_id, contiguous, observed_max)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(room_id, peer_id) DO UPDATE SET
-             contiguous = excluded.contiguous,
-             observed_max = excluded.observed_max",
-        params![
-            room_id.to_string(),
-            peer_id.to_string(),
-            watermark.contiguous as i64,
-            watermark.observed_max as i64,
-        ],
-    )?;
-    Ok(())
-}
-
-/// Inserts a room entry idempotently and advances its author's watermark.
+/// Inserts a room entry idempotently.
 ///
 /// Returns the assigned sequence number, or `None` when the entry was already
-/// present. The insert and the watermark update share one transaction so the
-/// watermark can never claim an entry that was not stored.
+/// present.
 pub fn store_entry(conn: &Connection, message: &Message) -> DbResult<Option<i64>> {
     let room_id = message
         .room_id
         .ok_or_else(|| DbError::Internal("a room entry needs a room".to_owned()))?;
-    let seq = crate::db::messages::insert_if_absent(conn, message, &ChannelKey::room(room_id))?;
-    note_entry(conn, room_id, message.sender_id, message.lamport)?;
-    Ok(seq)
+    crate::db::messages::insert_if_absent(conn, message, &ChannelKey::room(room_id))
 }
 
 impl Db {
@@ -245,18 +149,7 @@ impl Db {
         self.call(|conn| list(conn)).await
     }
 
-    /// The watermark recorded for one author in a room.
-    pub async fn room_watermark(&self, room_id: RoomId, peer_id: PeerId) -> DbResult<Watermark> {
-        self.call(move |conn| watermark(conn, room_id, peer_id))
-            .await
-    }
-
-    /// Every author's watermark in a room.
-    pub async fn room_watermarks(&self, room_id: RoomId) -> DbResult<Vec<(PeerId, Watermark)>> {
-        self.call(move |conn| watermarks(conn, room_id)).await
-    }
-
-    /// Stores a room entry idempotently and advances its author's watermark.
+    /// Stores a room entry idempotently.
     pub async fn store_room_entry(&self, message: &Message) -> DbResult<Option<i64>> {
         let message = message.clone();
         self.transaction(move |conn| store_entry(conn, &message))

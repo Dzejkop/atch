@@ -10,6 +10,7 @@ use std::{fmt, fs, io, net::SocketAddr, path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use iroh::{Endpoint, protocol::Router};
+use iroh_gossip::net::Gossip;
 use pidlock::Pidlock;
 use tokio::{sync::watch, task::JoinHandle};
 use tracing::{info, warn};
@@ -134,14 +135,16 @@ impl Daemon {
         let bus = Arc::new(EventBus::default());
         let shutdown = Shutdown::new();
         let local = identity.peer_id;
+        let gossip = Gossip::builder()
+            .max_message_size(rooms::MAX_MESSAGE_SIZE)
+            .spawn(endpoint.clone());
         let rooms = rooms::Rooms::new(
             db.clone(),
             bus.clone(),
             endpoint.clone(),
+            gossip.clone(),
             identity.secret_key.clone(),
-            shutdown.clone(),
         );
-        rooms.start_all().await.context("starting room services")?;
         let router = net::spawn_router(
             endpoint.clone(),
             db.clone(),
@@ -149,7 +152,9 @@ impl Daemon {
             local,
             shutdown.clone(),
             rooms.clone(),
+            gossip,
         );
+        rooms.start_all().await.context("starting room services")?;
         let outbox = net::spawn_outbox(db.clone(), endpoint.clone(), shutdown.clone());
 
         let listener = rpc::bind_socket(config.paths.socket_file())

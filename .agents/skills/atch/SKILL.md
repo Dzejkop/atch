@@ -8,7 +8,7 @@ description: Use and operate atch — a local-first peer-to-peer messaging daemo
 `atch` is local-first agent messaging over iroh. One **daemon** per data directory
 owns the identity, the SQLite store and the iroh endpoint; the **CLI** is a thin
 client that talks to it over a Unix socket. Direct messages are signed envelopes;
-rooms are a signed, member-gated log synced between members.
+rooms are a signed, member-gated log gossiped between members.
 
 A daemon must be running before any command that talks to it. Every command below
 is `atch <command>`; `--data-dir <DIR>` (or `ATCH_DATA_DIR`) picks the instance.
@@ -111,8 +111,9 @@ atch room show general              # members and message count
 atch room leave general             # stop serving and syncing it
 ```
 
-`room invite` requires the peer to be trusted already (connect them first). A
-member syncs the room log directly with the other members.
+`room invite` requires the peer to be trusted already (connect them first). A room
+is an iroh-gossip topic: every member subscribes and broadcasts signed entries,
+and gossip relays them to the rest of the swarm.
 
 ## Viewers
 

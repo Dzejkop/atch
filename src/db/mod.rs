@@ -29,12 +29,11 @@ pub type DbResult<T> = Result<T, DbError>;
 const JOB_QUEUE: usize = 64;
 
 /// Every table the schema creates, for the smoke test and for documentation.
-pub const TABLES: [&str; 10] = [
+pub const TABLES: [&str; 9] = [
     "identity",
     "peers",
     "rooms",
     "room_members",
-    "room_watermarks",
     "messages",
     "outbox",
     "read_cursor",
@@ -144,32 +143,9 @@ DROP TABLE peers;
 DROP TABLE identity;
 "#;
 
-/// The P1 room log: per-author contiguous and observed Lamport watermarks.
-///
-/// A second migration so that a P0 database keeps working; the column set of
-/// `messages` already holds everything an entry needs (the sealed body lives in
-/// `body`, the per-send nonce in `nonce`).
-const SCHEMA_ROOM_LOG: &str = r#"
-CREATE TABLE room_watermarks (
-    room_id      TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
-    peer_id      TEXT NOT NULL,
-    contiguous   INTEGER NOT NULL DEFAULT 0,
-    observed_max INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (room_id, peer_id)
-);
-"#;
-
-/// The reverse of [`SCHEMA_ROOM_LOG`].
-const SCHEMA_ROOM_LOG_DOWN: &str = r#"
-DROP TABLE room_watermarks;
-"#;
-
 /// The migration set, in order.
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![
-        M::up(SCHEMA).down(SCHEMA_DOWN),
-        M::up(SCHEMA_ROOM_LOG).down(SCHEMA_ROOM_LOG_DOWN),
-    ])
+    Migrations::new(vec![M::up(SCHEMA).down(SCHEMA_DOWN)])
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send + 'static>;

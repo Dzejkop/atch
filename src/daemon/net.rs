@@ -32,6 +32,7 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_tickets::endpoint::EndpointTicket;
+use iroh_gossip::net::Gossip;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     task::JoinHandle,
@@ -536,7 +537,7 @@ impl OutboxWorker {
 // Inbound handler
 // ---------------------------------------------------------------------------
 
-/// Spawns the router that accepts direct messages and room log sync.
+/// Spawns the router that accepts direct messages and room gossip.
 pub fn spawn_router(
     endpoint: Endpoint,
     db: Arc<Db>,
@@ -544,16 +545,18 @@ pub fn spawn_router(
     local: PeerId,
     shutdown: Shutdown,
     rooms: Arc<Rooms>,
+    gossip: Gossip,
 ) -> Router {
     let handler = DmHandler {
         db,
         bus,
         local,
         shutdown,
-        rooms: rooms.clone(),
+        rooms,
     };
-    rooms
-        .register(Router::builder(endpoint).accept(ALPN, handler))
+    Router::builder(endpoint)
+        .accept(ALPN, handler)
+        .accept(iroh_gossip::ALPN, gossip)
         .spawn()
 }
 
