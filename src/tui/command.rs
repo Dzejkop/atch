@@ -67,7 +67,7 @@ pub const HELP: &[&str] = &[
     "/pending                  join requests waiting for /admit",
     "/admit <member>           admit a pending member (name or id)",
     "/remove <member>          remove a member from this room",
-    "/file <path>              send a file (max 4 MiB)",
+    "/file <path>              send a file",
     "/save <message-id> [path] save a received file (default: cwd)",
     "/help  /quit              this help; leave (daemon keeps running)",
     "//text                    send text starting with a slash",

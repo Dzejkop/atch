@@ -227,10 +227,17 @@ impl Client {
         .await
     }
 
-    pub async fn file_save(&self, message: &str, out: PathBuf) -> Result<FileSaved, ClientError> {
+    /// Decrypts a file to `out`, fetching its content first (up to `timeout`) if needed.
+    pub async fn file_save(
+        &self,
+        message: &str,
+        out: PathBuf,
+        timeout: Option<Duration>,
+    ) -> Result<FileSaved, ClientError> {
         self.call(&Request::FileSave {
             message: message.to_owned(),
             out,
+            timeout_ms: timeout.map(duration_ms),
         })
         .await
     }

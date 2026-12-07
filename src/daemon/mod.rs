@@ -8,7 +8,7 @@
 //! - `receive`: applies room operations: membership, and decrypting messages;
 //! - `send`: encrypting and publishing our own messages;
 //! - `admission`: invites and knocks: who gets added to rooms we own;
-//! - `files`: reassembling files from their parts;
+//! - `files`: offering our files, fetching others' in the background, saving them;
 //! - `handlers`: answers RPC requests;
 //! - this module: startup, the socket server, connection handling and the event loop.
 //!
@@ -45,13 +45,14 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, broadcast, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
+use crate::blobs::{Blobs, BlobsError};
 use crate::crypto::{self, CryptoError};
 use crate::home::{Home, HomeError};
 use crate::identity::{Identity, IdentityError};
-use crate::ids::{MemberId, RoomId};
+use crate::ids::{MemberId, MessageId, RoomId};
 use crate::model::Event;
 use crate::node::{NetworkConfig, Node, NodeError, NodeEvent};
 use crate::rpc::{self, ErrorKind, Request, Response, RpcError};
@@ -65,8 +66,19 @@ const RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(5),
 ];
 
-/// How often expired invites stop being listened on and stale partial files are dropped.
+/// How often expired invites stop being listened on.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Files up to this size are fetched as soon as they are offered, unless configured otherwise.
+pub const DEFAULT_AUTO_FETCH_MAX: u64 = 1 << 30;
+
+/// How the daemon runs.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub network: NetworkConfig,
+    /// Largest file fetched as soon as it is offered; larger ones are fetched by `file save`.
+    pub auto_fetch_max: u64,
+}
 
 /// Reasons the daemon could not start, or had to stop.
 #[derive(Debug, Error)]
@@ -84,6 +96,8 @@ pub enum DaemonError {
     #[error(transparent)]
     Node(#[from] NodeError),
     #[error(transparent)]
+    Blobs(#[from] BlobsError),
+    #[error(transparent)]
     Crypto(#[from] CryptoError),
     #[error("{context}: {source}")]
     Io {
@@ -99,7 +113,14 @@ struct Daemon {
     home: Home,
     store: Store,
     node: Node,
+    blobs: Blobs,
     network: NetworkConfig,
+    /// See [`Config::auto_fetch_max`].
+    auto_fetch_max: u64,
+    /// Files to fetch now (see `files.rs`).
+    fetch_queue: mpsc::UnboundedSender<MessageId>,
+    /// Outcomes of fetch attempts, for `file save` waiting on one.
+    fetched: broadcast::Sender<files::Fetched>,
     identity: Mutex<Identity>,
     /// Our Olm account; holding it serializes all session changes (see the module docs).
     olm: tokio::sync::Mutex<crypto::Account>,
@@ -128,28 +149,25 @@ struct SyncStats {
 
 /// Runs the daemon in the foreground until it is asked to stop (RPC, SIGTERM or Ctrl-C) or
 /// cannot continue safely.
-pub async fn run(home: Home, network: NetworkConfig) -> Result<(), DaemonError> {
+pub async fn run(home: Home, config: Config) -> Result<(), DaemonError> {
     home.ensure()?;
     let _lock = lock(&home)?;
     let identity = Identity::load(&home.identity_file())?
         .ok_or_else(|| DaemonError::NotInitialized(home.root().to_owned()))?;
     let store = Store::open(&home.atch_db(), identity.id()).await?;
-    let olm = crypto::Account::load(identity.olm())?;
+    let olm = crypto::Account::load(identity.olm(), identity.node_key())?;
     let (node, node_events) =
-        Node::spawn(identity.node_key(), &home.p2panda_db(), &network).await?;
+        Node::spawn(identity.node_key(), &home.p2panda_db(), &config.network).await?;
+    let blobs = Blobs::spawn(&home.blobs_dir(), &home.blobs_key(), &config.network.relays).await?;
     let listener = bind(&home)?;
     info!(id = %identity.id(), home = %home.root().display(), "daemon started");
 
-    let daemon = Arc::new(Daemon::new(
-        home.clone(),
-        store,
-        node,
-        network,
-        identity,
-        olm,
-    ));
+    let (daemon, fetch_queue) =
+        Daemon::new(home.clone(), store, node, blobs, config, identity, olm);
+    let daemon = Arc::new(daemon);
 
     let processor = tokio::spawn(daemon.clone().process_node_events(node_events));
+    let fetcher = tokio::spawn(daemon.clone().fetcher(fetch_queue));
     daemon.open_rooms().await?;
     daemon.listen_for_unexpired_invites().await?;
     daemon.resume().await;
@@ -158,8 +176,10 @@ pub async fn run(home: Home, network: NetworkConfig) -> Result<(), DaemonError> 
     daemon.serve(listener).await;
 
     processor.abort();
+    fetcher.abort();
     maintenance.abort();
     announcer.abort();
+    daemon.blobs.shutdown().await;
     let _ = fs::remove_file(home.socket());
     let fatal = daemon
         .fatal
@@ -213,19 +233,26 @@ fn bind(home: &Home) -> Result<UnixListener, DaemonError> {
 }
 
 impl Daemon {
+    /// The daemon, and the queue its fetcher (see `files.rs`) has to drain.
     fn new(
         home: Home,
         store: Store,
         node: Node,
-        network: NetworkConfig,
+        blobs: Blobs,
+        config: Config,
         identity: Identity,
         olm: crypto::Account,
-    ) -> Self {
-        Daemon {
+    ) -> (Self, mpsc::UnboundedReceiver<MessageId>) {
+        let (fetch_queue, fetch_requests) = mpsc::unbounded_channel();
+        let daemon = Daemon {
             home,
             store,
             node,
-            network,
+            blobs,
+            network: config.network,
+            auto_fetch_max: config.auto_fetch_max,
+            fetch_queue,
+            fetched: broadcast::channel(256).0,
             identity: Mutex::new(identity),
             olm: tokio::sync::Mutex::new(olm),
             nudged: Mutex::new(HashMap::new()),
@@ -236,7 +263,8 @@ impl Daemon {
             fatal: Mutex::new(None),
             lifecycle: tokio::sync::Mutex::new(()),
             sync: Mutex::new(SyncStats::default()),
-        }
+        };
+        (daemon, fetch_requests)
     }
 
     fn me(&self) -> MemberId {
@@ -387,16 +415,13 @@ impl Daemon {
         }
     }
 
-    /// Periodic housekeeping: stop listening on invites that expired, drop stale partial files.
+    /// Periodic housekeeping: stop listening on invites that expired.
     async fn maintenance(self: Arc<Self>) {
         let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
         loop {
             tick.tick().await;
             if let Err(err) = self.stop_listening_on_expired_invites().await {
                 warn!("invite maintenance failed: {err}");
-            }
-            if let Err(err) = self.expire_incomplete_files().await {
-                warn!("file maintenance failed: {err}");
             }
         }
     }

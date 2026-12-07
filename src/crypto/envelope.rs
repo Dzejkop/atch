@@ -75,7 +75,7 @@ impl Account {
         for recipient in recipients.iter_mut() {
             if recipient.sessions.is_empty()
                 && self
-                    .restart(&recipient.keys, &mut recipient.sessions)
+                    .restart(recipient.member, &recipient.keys, &mut recipient.sessions)
                     .is_err()
             {
                 skipped.push(recipient.member);
@@ -126,7 +126,7 @@ impl Account {
             Ok(message) => message,
             Err(err) => return Opened::Undecryptable(format!("malformed Olm message: {err}")),
         };
-        let key = match self.decrypt_key(author_keys, &message, sessions) {
+        let key = match self.decrypt_key(author, author_keys, &message, sessions) {
             Ok(key) => key,
             Err(reason) => return Opened::Undecryptable(reason),
         };
@@ -148,9 +148,10 @@ impl Account {
     }
 
     /// Decrypts with the first session that can, else starts an inbound session from a
-    /// pre-key message that none of ours belongs to.
+    /// pre-key message that none of ours belongs to (if the author signed `author_keys`).
     fn decrypt_key(
         &mut self,
+        author: MemberId,
         author_keys: &MemberKeys,
         message: &OlmMessage,
         sessions: &mut Sessions,
@@ -169,10 +170,11 @@ impl Account {
         if sessions.contains_session(&pre_key.session_id()) {
             return Err("its session no longer decrypts it".into());
         }
+        author_keys.verify(author).map_err(|err| err.to_string())?;
         let identity = Curve25519PublicKey::from_bytes(author_keys.identity.into_array());
         let created = self
             .inner
-            .create_inbound_session(SessionConfig::version_1(), identity, pre_key)
+            .create_inbound_session(SessionConfig::version_2(), identity, pre_key)
             .map_err(|err| err.to_string())?;
         sessions.prefer_new(created.session);
         Ok(created.plaintext)

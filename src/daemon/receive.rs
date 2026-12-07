@@ -1,7 +1,7 @@
 //! Applying room operations: membership changes, and opening encrypted messages.
 //!
 //! Each author's operations arrive in log order, at least once. Decrypting consumes Olm keys,
-//! so an operation's effect (a message, a name, a file part, a membership change, a parked
+//! so an operation's effect (a message, a name, a file offer, a membership change, a parked
 //! message), the sessions it advanced and the (room, author) high-water mark are stored in one
 //! transaction before the operation is acknowledged; an operation at or below the mark is
 //! skipped. Operations are applied whatever our own state in the room, so the member list stays
@@ -22,12 +22,12 @@ use tracing::{debug, info, warn};
 
 use super::Daemon;
 use super::events::EventError;
-use super::files::Start;
 use crate::crypto::{self, Account, Opened, Recipient};
-use crate::ids::{MemberId, MessageId, RoomId};
+use crate::files;
+use crate::ids::{BlobId, MemberId, MessageId, RoomId};
 use crate::membership::Change;
-use crate::model::{Event, MemberState, Message, clean_name};
-use crate::store::{NewMessage, RoomRow, StoreError, Tx};
+use crate::model::{Event, FileStatus, MemberState, Message, clean_name};
+use crate::store::{NewMessage, RoomRow, StoreError, StoredFile, Tx};
 use crate::wire::{self, Envelope, MemberKeys, RoomOp, Wire};
 
 /// Least time between two nudges to the same member in the same room.
@@ -36,7 +36,7 @@ pub(super) const NUDGE_INTERVAL: Duration = Duration::from_secs(30);
 /// What a received message changed, to act on once its transaction committed.
 #[derive(Default)]
 struct Received {
-    /// Messages delivered (a text, or a file that is now complete).
+    /// Messages delivered (a text, or a file offer).
     messages: Vec<Message>,
     /// The author announced its name.
     renamed: bool,
@@ -117,14 +117,7 @@ impl Daemon {
         });
         let me = self.me();
         match change {
-            Change::Added { member, keys } if member == me => {
-                if keys != self.olm.lock().await.keys() {
-                    // Others would encrypt to keys we cannot use: the owner erred or lies.
-                    warn!(room = %room.short(),
-                        "the owner added us with keys that are not ours; we cannot read the room");
-                }
-                self.on_admitted(room).await
-            }
+            Change::Added { member, .. } if member == me => self.on_admitted(room).await,
             Change::Added { .. } => {
                 self.announce.notify_one();
                 self.drain_parked(room).await
@@ -327,32 +320,31 @@ impl Daemon {
                 };
                 tx.insert_message(&new).await?
             }
-            Wire::FileStart {
+            Wire::File {
                 name,
                 size,
-                blake3,
-                chunks,
+                blob,
+                key,
+                provider,
                 caption,
-                data,
             } => {
-                let start = Start {
+                // Delivered at once; its content is fetched separately (see `files.rs`).
+                let new = NewMessage {
                     id,
                     room,
                     author,
                     sent_at_ms,
-                    name: &name,
-                    size,
-                    chunks,
-                    blake3: blake3.into_array(),
-                    caption: caption.as_deref(),
-                    data: &data,
+                    text: caption,
+                    file: Some(StoredFile {
+                        name: files::sanitize_name(&name),
+                        size,
+                        blob: BlobId::from_bytes(blob.into_array()),
+                        key: key.into_array(),
+                        provider,
+                        status: FileStatus::Offered,
+                    }),
                 };
-                self.on_file_start(tx, &start).await?
-            }
-            Wire::FileChunk { file, index, data } => {
-                let file = MessageId::derive(room, author, &file.into_array());
-                self.on_file_chunk(tx, room, author, file, index, &data)
-                    .await?
+                tx.insert_message(&new).await?
             }
         };
         received.messages.extend(message);
@@ -361,6 +353,7 @@ impl Daemon {
 
     async fn after_receiving(&self, room: RoomId, author: MemberId, received: Received) {
         for message in received.messages {
+            self.auto_fetch(&message);
             self.publish_event(Event::Message { message });
         }
         if received.renamed {
@@ -405,7 +398,7 @@ impl Daemon {
             return Ok(());
         }
         let mut sessions = olm.load_sessions(&tx.sessions(room, peer).await?)?;
-        olm.restart(&keys, &mut sessions)?;
+        olm.restart(peer, &keys, &mut sessions)?;
         let mut recipients = vec![Recipient {
             member: peer,
             keys,

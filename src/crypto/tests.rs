@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::ids::{MemberId, RoomId};
+use crate::node::NodeKey;
 use crate::wire::Envelope;
 
 const ROOM: RoomId = RoomId::from_bytes([7; 32]);
@@ -11,16 +12,19 @@ const ROOM: RoomId = RoomId::from_bytes([7; 32]);
 /// One identity with its sessions (in [`ROOM`]) per peer.
 struct Party {
     id: MemberId,
+    key: NodeKey,
     account: Account,
     sessions: HashMap<MemberId, Sessions>,
 }
 
 impl Party {
-    fn new(byte: u8) -> Self {
+    fn new() -> Self {
         let secret = AccountSecret::generate().unwrap();
+        let key = NodeKey::generate();
         Self {
-            id: MemberId::from_bytes([byte; 32]),
-            account: Account::load(&secret).unwrap(),
+            id: key.id(),
+            account: Account::load(&secret, &key).unwrap(),
+            key,
             sessions: HashMap::new(),
         }
     }
@@ -73,7 +77,7 @@ fn body(text: &str) -> Opened {
 
 #[test]
 fn round_trip_to_several_recipients_and_back() {
-    let (mut a, mut b, mut c) = (Party::new(1), Party::new(2), Party::new(3));
+    let (mut a, mut b, mut c) = (Party::new(), Party::new(), Party::new());
     let envelope = a.seal(&[&b, &c], Some("hello"));
     assert_eq!(b.open(&a, &envelope), body("hello"));
     assert_eq!(c.open(&a, &envelope), body("hello"));
@@ -92,7 +96,7 @@ fn round_trip_to_several_recipients_and_back() {
 
 #[test]
 fn both_sides_initiating_at_once_converge() {
-    let (mut a, mut b) = (Party::new(1), Party::new(2));
+    let (mut a, mut b) = (Party::new(), Party::new());
     let from_a = a.seal(&[&b], Some("a first"));
     let from_b = b.seal(&[&a], Some("b first"));
     assert_eq!(a.open(&b, &from_b), body("b first"));
@@ -116,7 +120,7 @@ fn both_sides_initiating_at_once_converge() {
 
 #[test]
 fn out_of_order_messages_within_the_window_decrypt() {
-    let (mut a, mut b) = (Party::new(1), Party::new(2));
+    let (mut a, mut b) = (Party::new(), Party::new());
     let first = a.seal(&[&b], Some("1"));
     assert_eq!(b.open(&a, &first), body("1"));
     let reply = b.seal(&[&a], Some("ok"));
@@ -136,7 +140,7 @@ fn out_of_order_messages_within_the_window_decrypt() {
 
 #[test]
 fn only_recipients_can_open() {
-    let (mut a, mut b, mut c) = (Party::new(1), Party::new(2), Party::new(3));
+    let (mut a, mut b, mut c) = (Party::new(), Party::new(), Party::new());
     let envelope = a.seal(&[&b], Some("for b"));
     assert_eq!(c.open(&a, &envelope), Opened::NotForUs);
 
@@ -150,7 +154,7 @@ fn only_recipients_can_open() {
 
 #[test]
 fn bodies_are_bound_to_room_author_and_id() {
-    let (mut a, mut b) = (Party::new(1), Party::new(2));
+    let (mut a, mut b) = (Party::new(), Party::new());
     let envelope = a.seal(&[&b], Some("bound"));
     let mut moved = envelope.clone();
     moved.id = serde_bytes::ByteArray::new([0; 32]);
@@ -174,7 +178,7 @@ fn bodies_are_bound_to_room_author_and_id() {
 
 #[test]
 fn sessions_survive_pickling() {
-    let (mut a, mut b) = (Party::new(1), Party::new(2));
+    let (mut a, mut b) = (Party::new(), Party::new());
     let first = a.seal(&[&b], Some("before"));
     assert_eq!(b.open(&a, &first), body("before"));
 
@@ -199,22 +203,22 @@ fn sessions_survive_pickling() {
     let json = serde_json::to_string(&secret).unwrap();
     let restored: AccountSecret = serde_json::from_str(&json).unwrap();
     assert_eq!(
-        Account::load(&restored).unwrap().keys(),
-        Account::load(&secret).unwrap().keys()
+        Account::load(&restored, &a.key).unwrap().keys(),
+        Account::load(&secret, &a.key).unwrap().keys()
     );
-    assert!(account_load_rejects_a_wrong_key(&secret));
+    assert!(account_load_rejects_a_wrong_key(&secret, &a.key));
 }
 
-fn account_load_rejects_a_wrong_key(secret: &AccountSecret) -> bool {
+fn account_load_rejects_a_wrong_key(secret: &AccountSecret, key: &NodeKey) -> bool {
     let mut json: serde_json::Value = serde_json::to_value(secret).unwrap();
     json["pickle_key"] = serde_json::to_value(serde_bytes::ByteArray::new([0u8; 32])).unwrap();
     let wrong: AccountSecret = serde_json::from_value(json).unwrap();
-    Account::load(&wrong).is_err()
+    Account::load(&wrong, key).is_err()
 }
 
 #[test]
 fn a_wedged_session_recovers_with_a_nudge() {
-    let (mut a, mut b) = (Party::new(1), Party::new(2));
+    let (mut a, mut b) = (Party::new(), Party::new());
     let first = a.seal(&[&b], Some("1"));
     assert_eq!(b.open(&a, &first), body("1"));
     let reply = b.seal(&[&a], Some("2"));
@@ -227,7 +231,9 @@ fn a_wedged_session_recovers_with_a_nudge() {
 
     // b starts a fresh session and nudges a with it; a switches over.
     let mut sessions = b.sessions.remove(&a.id).unwrap_or_default();
-    b.account.restart(&a.account.keys(), &mut sessions).unwrap();
+    b.account
+        .restart(a.id, &a.account.keys(), &mut sessions)
+        .unwrap();
     b.sessions.insert(a.id, sessions);
     let nudge = b.seal(&[&a], None);
     assert_eq!(a.open(&b, &nudge), Opened::Nudge);
@@ -238,13 +244,14 @@ fn a_wedged_session_recovers_with_a_nudge() {
 
 #[test]
 fn unusable_recipient_keys_are_skipped() {
-    let (a, b) = (Party::new(1), Party::new(2));
+    let (a, b) = (Party::new(), Party::new());
     let mut recipients = vec![
         Recipient {
             member: MemberId::from_bytes([9; 32]),
             keys: crate::wire::MemberKeys {
                 identity: serde_bytes::ByteArray::new([0; 32]),
                 fallback: serde_bytes::ByteArray::new([0; 32]),
+                signature: serde_bytes::ByteArray::new([0; 64]),
             },
             sessions: Sessions::new(),
         },
@@ -260,4 +267,31 @@ fn unusable_recipient_keys_are_skipped() {
         .unwrap();
     assert_eq!(skipped, [MemberId::from_bytes([9; 32])]);
     assert_eq!(envelope.recipients.len(), 1);
+}
+
+/// Sessions are only started with keys their member signed: an owner substituting its own keys
+/// for a member's gets nothing sealed for them, and a pre-key message claimed to come from keys
+/// the author did not sign is not opened.
+#[test]
+fn sessions_need_keys_signed_by_their_member() {
+    let (mut a, b, mut owner) = (Party::new(), Party::new(), Party::new());
+    let mut substituted = vec![Recipient {
+        member: b.id,
+        keys: owner.account.keys(),
+        sessions: Sessions::new(),
+    }];
+    let (envelope, skipped) = a
+        .account
+        .seal(ROOM, a.id, [1; 32], Some(b"x"), &mut substituted)
+        .unwrap();
+    assert_eq!(skipped, [b.id]);
+    assert!(envelope.recipients.is_empty());
+
+    let envelope = a.seal(&[&owner], Some("for the owner"));
+    let sessions = owner.sessions.entry(a.id).or_default();
+    let opened = owner
+        .account
+        .open(ROOM, a.id, &b.account.keys(), owner.id, &envelope, sessions);
+    assert!(matches!(opened, Opened::Undecryptable(_)), "{opened:?}");
+    assert_eq!(owner.open(&a, &envelope), body("for the owner"));
 }

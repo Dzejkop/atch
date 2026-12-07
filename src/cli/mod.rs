@@ -10,11 +10,12 @@
 //! | 0 | success |
 //! | 1 | other error |
 //! | 2 | usage error / invalid argument / ambiguous target |
-//! | 3 | timeout (`recv --timeout`, `room join --timeout`) |
+//! | 3 | timeout (`recv`, `room join`, `file save` with `--timeout`) |
 //! | 4 | not found (room, member, message) |
 //! | 5 | not permitted (not the owner, not admitted yet, removed) |
 //! | 6 | daemon unavailable (could not start or reach it) |
 //! | 7 | not initialised (run `atch init`) |
+//! | 8 | unavailable: a peer this needs is offline (e.g. `file save` while the sender is) |
 
 mod duration;
 mod output;
@@ -27,6 +28,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::daemon::{self, DEFAULT_AUTO_FETCH_MAX};
 use crate::home::Home;
 use crate::identity::Identity;
 use crate::ids::MemberId;
@@ -56,7 +58,7 @@ pub struct Cli {
     json: bool,
 
     #[command(flatten)]
-    net: NetArgs,
+    daemon: DaemonArgs,
 
     #[command(subcommand)]
     command: Command,
@@ -69,9 +71,9 @@ impl Cli {
     }
 }
 
-/// Network settings, applied when this invocation starts a daemon.
+/// Daemon settings, applied when this invocation starts a daemon.
 #[derive(Debug, Clone, Args)]
-pub struct NetArgs {
+pub struct DaemonArgs {
     /// Relay URL(s), comma-separated, or `none` for LAN-only (mDNS).
     #[arg(long, env = "ATCH_RELAY", global = true, default_value = DEFAULT_RELAY)]
     relay: String,
@@ -83,10 +85,22 @@ pub struct NetArgs {
     /// Network name; only nodes with the same name talk to each other.
     #[arg(long, env = "ATCH_NETWORK", global = true, default_value = "atch/0")]
     network: String,
+
+    /// Largest received file (bytes) fetched as soon as it is offered; larger ones are fetched
+    /// by `file save`.
+    #[arg(long, env = "ATCH_AUTO_FETCH_MAX", global = true, default_value_t = DEFAULT_AUTO_FETCH_MAX)]
+    auto_fetch_max: u64,
 }
 
-impl NetArgs {
-    fn config(&self) -> NetworkConfig {
+impl DaemonArgs {
+    fn config(&self) -> daemon::Config {
+        daemon::Config {
+            network: self.network_config(),
+            auto_fetch_max: self.auto_fetch_max,
+        }
+    }
+
+    fn network_config(&self) -> NetworkConfig {
         let relays = if self.relay.trim().eq_ignore_ascii_case("none") {
             Vec::new()
         } else {
@@ -109,6 +123,7 @@ impl NetArgs {
         let mut args = vec![
             format!("--relay={}", self.relay),
             format!("--network={}", self.network),
+            format!("--auto-fetch-max={}", self.auto_fetch_max),
         ];
         if self.no_mdns {
             args.push("--no-mdns".into());
@@ -160,7 +175,7 @@ enum Command {
     /// Read message history.
     #[command(subcommand)]
     Msg(MsgCommand),
-    /// Work with received files.
+    /// Work with files.
     #[command(subcommand)]
     File(FileCommand),
     /// Terminal UI for humans: watch rooms and chat. Never marks messages read.
@@ -224,12 +239,15 @@ enum MsgCommand {
 
 #[derive(Debug, Subcommand)]
 enum FileCommand {
-    /// Copy a received (or sent) file out of the store.
+    /// Decrypt a received (or sent) file to disk, fetching it from its sender first if needed.
     Save {
         message: String,
         /// Target file or directory (default: current directory).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Give up waiting for the file's content after this long (exit code 3).
+        #[arg(long, default_value = "60s", value_parser = parse_duration)]
+        timeout: Duration,
     },
 }
 
@@ -243,6 +261,7 @@ pub enum Exit {
     NotPermitted = 5,
     Daemon = 6,
     NotInitialized = 7,
+    Unavailable = 8,
 }
 
 /// A failed command: what to print and which exit code to use.
@@ -267,6 +286,7 @@ impl CliError {
             Exit::NotPermitted => "not_permitted",
             Exit::Daemon => "daemon_unavailable",
             Exit::NotInitialized => "not_initialized",
+            Exit::Unavailable => "unavailable",
         }
     }
 }
@@ -279,6 +299,7 @@ impl From<ClientError> for CliError {
                 ErrorKind::NotFound => Exit::NotFound,
                 ErrorKind::NotPermitted => Exit::NotPermitted,
                 ErrorKind::Timeout => Exit::Timeout,
+                ErrorKind::Unavailable => Exit::Unavailable,
                 ErrorKind::Internal => Exit::Error,
             },
             ClientError::NotRunning(_)
@@ -312,23 +333,23 @@ struct DaemonResult {
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     let out = Output { json: cli.json };
     let home = Home::resolve(cli.home).map_err(error)?;
-    let net = cli.net;
+    let settings = cli.daemon;
 
     match cli.command {
         Command::Init { name } => init(&home, name, out).await,
         Command::Status => status(&home, out).await,
         Command::Daemon(DaemonCommand::Run) => {
             init_daemon_logging();
-            crate::daemon::run(home, net.config()).await.map_err(|err| {
+            daemon::run(home, settings.config()).await.map_err(|err| {
                 let exit = match err {
-                    crate::daemon::DaemonError::NotInitialized(_) => Exit::NotInitialized,
+                    daemon::DaemonError::NotInitialized(_) => Exit::NotInitialized,
                     _ => Exit::Daemon,
                 };
                 CliError::new(exit, err.to_string())
             })
         }
         Command::Daemon(DaemonCommand::Start) => {
-            let client = process::ensure_running(&home, &net).await?;
+            let client = process::ensure_running(&home, &settings).await?;
             let status = client.status().await?;
             let result = DaemonResult {
                 running: true,
@@ -355,7 +376,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Command::Tui => {
-            let client = process::ensure_running(&home, &net).await?;
+            let client = process::ensure_running(&home, &settings).await?;
             let summary = crate::tui::run(client).await.map_err(error)?;
             for code in summary.invites {
                 println!("invite code shown in this session: {code}");
@@ -363,7 +384,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         command => {
-            let client = process::ensure_running(&home, &net).await?;
+            let client = process::ensure_running(&home, &settings).await?;
             daemon_command(&client, command, out).await
         }
     }
@@ -508,13 +529,14 @@ async fn daemon_command(client: &Client, command: Command, out: Output) -> Resul
         Command::File(FileCommand::Save {
             message,
             out: target,
+            timeout,
         }) => {
             let target = match target {
                 Some(path) => path,
                 None => std::env::current_dir().map_err(error)?,
             };
             let target = std::path::absolute(&target).map_err(error)?;
-            let saved = client.file_save(&message, target).await?;
+            let saved = client.file_save(&message, target, Some(timeout)).await?;
             out.show(&saved, |s| s.path.display().to_string())?;
             Ok(())
         }

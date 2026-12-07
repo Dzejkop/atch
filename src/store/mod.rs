@@ -1,5 +1,6 @@
-//! atch's own SQLite database (`atch.db`): rooms, members, decrypted messages and local-only
-//! state (invites, read flags, partial files), plus the encryption state that goes with them:
+//! atch's own SQLite database (`atch.db`): rooms, members, decrypted messages, offered files and
+//! local-only state (invites, read flags, file fetch status), plus the encryption state that
+//! goes with them:
 //! Olm sessions, which operations have been processed, messages parked until their author's
 //! membership is known, and our own messages not yet published.
 //!
@@ -32,7 +33,7 @@ use thiserror::Error;
 
 use crate::ids::MemberId;
 
-pub use files::{IncomingFile, NewChunk, Staged};
+pub use files::StoredFile;
 pub use inbox::{MAX_PARKED_PER_AUTHOR, MAX_PARKED_PER_ROOM, Parked};
 pub use invites::{InviteRow, WaitingKnock};
 pub use messages::NewMessage;
@@ -82,19 +83,21 @@ CREATE TABLE IF NOT EXISTS rooms (
     created_at     INTEGER NOT NULL
 );
 
--- Everyone we know of per room: members (with the keys the owner's `Add` asserted), people
--- who knocked (with the keys from their knock) and former members. `left_at` is the leaver's
--- own clock, compared with the clock of its later knocks.
+-- Everyone we know of per room: members (with the keys the owner's `Add` carried), people
+-- who knocked (with the keys from their knock) and former members. Keys are stored only after
+-- their member's signature (`key_signature`) verified. `left_at` is the leaver's own clock,
+-- compared with the clock of its later knocks.
 CREATE TABLE IF NOT EXISTS members (
-    room_id      TEXT NOT NULL,
-    member_id    TEXT NOT NULL,
-    state        TEXT NOT NULL,
-    access       TEXT,
-    name         TEXT,
-    identity_key BLOB,
-    fallback_key BLOB,
-    left_at      INTEGER,
-    updated_at   INTEGER NOT NULL,
+    room_id       TEXT NOT NULL,
+    member_id     TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    access        TEXT,
+    name          TEXT,
+    identity_key  BLOB,
+    fallback_key  BLOB,
+    key_signature BLOB,
+    left_at       INTEGER,
+    updated_at    INTEGER NOT NULL,
     PRIMARY KEY (room_id, member_id)
 );
 
@@ -106,40 +109,23 @@ CREATE TABLE IF NOT EXISTS messages (
     sent_at     INTEGER NOT NULL,
     received_at INTEGER NOT NULL,
     text        TEXT,
-    file_name   TEXT,
-    file_size   INTEGER,
-    file_hash   TEXT,
     read        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_unread ON messages (read, room_id, seq);
 CREATE INDEX IF NOT EXISTS messages_room ON messages (room_id, seq);
 
-CREATE TABLE IF NOT EXISTS incoming_files (
-    id          TEXT PRIMARY KEY,
-    room_id     TEXT NOT NULL,
-    author      TEXT NOT NULL,
-    sent_at     INTEGER NOT NULL,
-    received_at INTEGER NOT NULL,
-    name        TEXT NOT NULL,
-    size        INTEGER NOT NULL,
-    hash        TEXT NOT NULL,
-    chunks      INTEGER NOT NULL,
-    caption     TEXT
+-- The file a message offers: its encrypted content's blob (hex BLAKE3 of the ciphertext), the
+-- content key, the provider to fetch it from (CBOR `wire::BlobProvider`) and how far fetching
+-- got (`model::FileStatus`).
+CREATE TABLE IF NOT EXISTS files (
+    message_id TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    blob       TEXT NOT NULL,
+    key        BLOB NOT NULL,
+    provider   BLOB NOT NULL,
+    status     TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS incoming_files_sender ON incoming_files (room_id, author);
-
--- Chunks are keyed by their author too: a chunk that arrives before its file's start cannot be
--- checked yet, and must not block the real author's chunk with the same index.
-CREATE TABLE IF NOT EXISTS file_chunks (
-    file_id     TEXT NOT NULL,
-    author      TEXT NOT NULL,
-    idx         INTEGER NOT NULL,
-    room_id     TEXT NOT NULL,
-    received_at INTEGER NOT NULL,
-    data        BLOB NOT NULL,
-    PRIMARY KEY (file_id, author, idx)
-);
-CREATE INDEX IF NOT EXISTS file_chunks_sender ON file_chunks (room_id, author);
 
 -- Invites minted by this node; `id` is the knock topic derived from the invite's secret.
 CREATE TABLE IF NOT EXISTS invites (

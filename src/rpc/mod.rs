@@ -101,10 +101,12 @@ pub enum Request {
         limit: u32,
         before: Option<String>,
     },
-    /// Copy a received file to `out` (an absolute file path, or a directory to put it in).
+    /// Decrypt a file to `out` (an absolute file path, or a directory to put it in). If its
+    /// content is not here yet, fetch it first, waiting up to `timeout_ms`.
     FileSave {
         message: String,
         out: PathBuf,
+        timeout_ms: Option<u64>,
     },
     Subscribe,
 }
@@ -144,6 +146,8 @@ pub enum ErrorKind {
     NotPermitted,
     /// A bounded wait expired.
     Timeout,
+    /// A peer this needs cannot be reached (e.g. the sender of a file is offline).
+    Unavailable,
     Internal,
 }
 

@@ -1,5 +1,6 @@
 //! Mapping internal errors onto RPC error kinds (and thus CLI exit codes).
 
+use crate::blobs::BlobsError;
 use crate::crypto::CryptoError;
 use crate::files::FileError;
 use crate::invite::InviteError;
@@ -60,7 +61,17 @@ impl From<InviteError> for RpcError {
 
 impl From<FileError> for RpcError {
     fn from(err: FileError) -> Self {
-        RpcError::new(ErrorKind::InvalidArgument, err.to_string())
+        let kind = match err {
+            FileError::TooLarge | FileError::Changed => ErrorKind::InvalidArgument,
+            FileError::Truncated | FileError::Corrupt | FileError::Io(_) => ErrorKind::Internal,
+        };
+        RpcError::new(kind, err.to_string())
+    }
+}
+
+impl From<BlobsError> for RpcError {
+    fn from(err: BlobsError) -> Self {
+        RpcError::new(ErrorKind::Internal, err.to_string())
     }
 }
 

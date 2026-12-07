@@ -104,6 +104,11 @@ id_type!(
     /// invite's secret (see [`crate::invite::InviteSecret`]).
     InviteId
 );
+id_type!(
+    /// A file's encrypted content in the blob store: the BLAKE3 hash of the ciphertext (see
+    /// [`crate::blobs`]).
+    BlobId
+);
 
 /// Domain separation for [`RoomId::derive`] (BLAKE3 `derive_key`).
 const ROOM_ID_CONTEXT: &str = "atch 2026-12 room id v1";

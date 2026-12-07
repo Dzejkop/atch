@@ -102,7 +102,12 @@ async fn run(client: &Client, effect: Effect) -> Action {
         Effect::Save { message, path } => {
             let target = path.map_or_else(std::env::current_dir, Ok);
             match target.and_then(|p| std::path::absolute(&p)) {
-                Ok(target) => done(client.file_save(&message, target).await.map(Outcome::Saved)),
+                Ok(target) => done(
+                    client
+                        .file_save(&message, target, None)
+                        .await
+                        .map(Outcome::Saved),
+                ),
                 Err(err) => Action::Failed(format!("save: {err}")),
             }
         }

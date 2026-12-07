@@ -5,7 +5,9 @@ use serde_bytes::ByteArray;
 use vodozemac::Curve25519PublicKey;
 use vodozemac::olm::{self, AccountPickle, SessionConfig};
 
-use super::{CryptoError, Sessions, random};
+use super::{CryptoError, Sessions, keys, random};
+use crate::ids::MemberId;
+use crate::node::NodeKey;
 use crate::wire::MemberKeys;
 
 /// The persisted form of an [`Account`]: the account's pickle, encrypted with `pickle_key`,
@@ -56,15 +58,17 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn load(secret: &AccountSecret) -> Result<Self, CryptoError> {
+    /// Restores the account; its published keys are signed with `member_key`.
+    pub fn load(secret: &AccountSecret, member_key: &NodeKey) -> Result<Self, CryptoError> {
         let pickle_key = secret.pickle_key.into_array();
         let pickle = AccountPickle::from_encrypted(&secret.account, &pickle_key)
             .map_err(|err| CryptoError::Pickle(err.to_string()))?;
         let inner = olm::Account::from_pickle(pickle);
-        let keys = MemberKeys {
-            identity: ByteArray::new(inner.curve25519_key().to_bytes()),
-            fallback: secret.fallback,
-        };
+        let keys = keys::sign(
+            member_key,
+            inner.curve25519_key().to_bytes(),
+            secret.fallback.into_array(),
+        );
         Ok(Self {
             inner,
             pickle_key,
@@ -72,7 +76,7 @@ impl Account {
         })
     }
 
-    /// Our public keys, as published in knocks and asserted by the owner's `Add`.
+    /// Our signed public keys, as published in knocks and relayed by the owner's `Add`.
     pub fn keys(&self) -> MemberKeys {
         self.keys
     }
@@ -87,15 +91,22 @@ impl Account {
         sessions.to_pickles(&self.pickle_key)
     }
 
-    /// Starts a fresh outbound session to a peer and makes it the preferred one, e.g. when the
-    /// existing ones are wedged. The peer switches to it once it receives a message on it.
-    pub fn restart(&self, peer: &MemberKeys, sessions: &mut Sessions) -> Result<(), CryptoError> {
+    /// Starts a fresh outbound session to `peer` (whose signed keys are `keys`) and makes it the
+    /// preferred one, e.g. when the existing ones are wedged. The peer switches to it once it
+    /// receives a message on it.
+    pub fn restart(
+        &self,
+        peer: MemberId,
+        keys: &MemberKeys,
+        sessions: &mut Sessions,
+    ) -> Result<(), CryptoError> {
+        keys.verify(peer)?;
         let session = self
             .inner
             .create_outbound_session(
-                SessionConfig::version_1(),
-                Curve25519PublicKey::from_bytes(peer.identity.into_array()),
-                Curve25519PublicKey::from_bytes(peer.fallback.into_array()),
+                SessionConfig::version_2(),
+                Curve25519PublicKey::from_bytes(keys.identity.into_array()),
+                Curve25519PublicKey::from_bytes(keys.fallback.into_array()),
             )
             .map_err(|err| CryptoError::Session(err.to_string()))?;
         sessions.prefer_new(session);

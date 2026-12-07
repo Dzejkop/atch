@@ -7,6 +7,7 @@
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 
+use super::files::{self, StoredFile};
 use super::{Store, StoreError, Tx, now_ms, parse};
 use crate::ids::{MemberId, MessageId, RoomId};
 use crate::model::{FileInfo, MemberRef, Message, RoomRef};
@@ -19,7 +20,7 @@ pub struct NewMessage {
     pub author: MemberId,
     pub sent_at_ms: u64,
     pub text: Option<String>,
-    pub file: Option<FileInfo>,
+    pub file: Option<StoredFile>,
 }
 
 /// Message query with room and author names joined in; `$tail` adds WHERE/ORDER clauses.
@@ -29,26 +30,26 @@ macro_rules! select_messages {
         concat!(
             "SELECT g.seq, g.id, g.room_id, r.name AS room_name, g.author,
                 m.name AS author_name, g.sent_at, g.received_at, g.text,
-                g.file_name, g.file_size, g.file_hash
+                f.name AS file_name, f.size AS file_size, f.status AS file_status
              FROM messages g
              JOIN rooms r ON r.id = g.room_id
-             LEFT JOIN members m ON m.room_id = g.room_id AND m.member_id = g.author ",
+             LEFT JOIN members m ON m.room_id = g.room_id AND m.member_id = g.author
+             LEFT JOIN files f ON f.message_id = g.id ",
             $tail
         )
     };
 }
 
 impl Tx {
-    /// Stores a message unless it is already known; returns it only if it was new.
+    /// Stores a message (and its file) unless it is already known; returns it only if it was
+    /// new.
     pub async fn insert_message(
         &mut self,
         new: &NewMessage,
     ) -> Result<Option<Message>, StoreError> {
         let result = sqlx::query(
-            "INSERT INTO messages
-                (id, room_id, author, sent_at, received_at, text, file_name, file_size,
-                 file_hash, read)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO messages (id, room_id, author, sent_at, received_at, text, read)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(new.id.to_hex())
@@ -57,14 +58,14 @@ impl Tx {
         .bind(new.sent_at_ms as i64)
         .bind(now_ms() as i64)
         .bind(&new.text)
-        .bind(new.file.as_ref().map(|f| f.name.clone()))
-        .bind(new.file.as_ref().map(|f| f.size as i64))
-        .bind(new.file.as_ref().map(|f| f.blake3.clone()))
         .bind(new.author == self.me)
         .execute(&mut *self.tx)
         .await?;
         if result.rows_affected() == 0 {
             return Ok(None);
+        }
+        if let Some(file) = &new.file {
+            files::insert(&mut self.tx, new.id, file).await?;
         }
         message(&mut self.tx, self.me, new.id).await
     }
@@ -181,7 +182,7 @@ fn to_message(row: SqliteRow, me: MemberId) -> Result<Message, StoreError> {
         Some(name) => Some(FileInfo {
             name,
             size: row.try_get::<i64, _>("file_size")? as u64,
-            blake3: row.try_get("file_hash")?,
+            status: files::status(row.try_get("file_status")?)?,
         }),
         None => None,
     };

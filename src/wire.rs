@@ -7,9 +7,10 @@
 //! This is atch's application protocol, kept separate from p2panda types so it can be reasoned
 //! about (and versioned) on its own.
 //!
-//! Files are sent as a [`Wire::FileStart`] followed by [`Wire::FileChunk`]s that reference the
-//! start's envelope id; see [`crate::files`] for the chunking rules. Keeping file content inside
-//! the room means files get the same end-to-end encryption and offline catch-up as text.
+//! A file travels outside the room: its content, encrypted under a one-off key (see
+//! [`crate::files`]), is a blob that receivers fetch directly from the sender (see
+//! [`crate::blobs`]). The room only carries a [`Wire::File`] offer with the blob's hash, the key
+//! and where to fetch it, end-to-end encrypted like any message.
 //!
 //! [`Knock`] is the only thing atch publishes outside a room: on an invite's knock topic.
 
@@ -23,7 +24,7 @@ use thiserror::Error;
 pub enum RoomOp {
     /// The owner's first operation: the room exists and the owner is its first member.
     Create { keys: MemberKeys },
-    /// The owner admits `member`, asserting its encryption keys (taken from its signed knock).
+    /// The owner admits `member` with the encryption keys `member` signed (taken from its knock).
     Add {
         member: ByteArray<32>,
         keys: MemberKeys,
@@ -37,11 +38,14 @@ pub enum RoomOp {
 }
 
 /// A member's public Olm keys: its long-term Curve25519 identity key and the fallback key others
-/// use to start sessions with it.
+/// use to start sessions with it, signed by the member itself (see
+/// [`MemberKeys::verify`](crate::wire::MemberKeys::verify)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MemberKeys {
     pub identity: ByteArray<32>,
     pub fallback: ByteArray<32>,
+    /// The member's Ed25519 signature over both keys and its id.
+    pub signature: ByteArray<64>,
 }
 
 /// An encrypted message: the body is encrypted once under a fresh content key, which is wrapped
@@ -79,21 +83,25 @@ pub enum Wire {
     Profile { name: String },
     /// A text message.
     Text { body: String },
-    /// First part of a file: metadata plus the first chunk of content.
-    FileStart {
+    /// A file offer: its content is the blob `blob` (BLAKE3 of the ciphertext), encrypted
+    /// under `key`, `size` bytes when decrypted, served by `provider`.
+    File {
         name: String,
         size: u64,
-        blake3: ByteArray<32>,
-        chunks: u32,
+        blob: ByteArray<32>,
+        key: ByteArray<32>,
+        provider: BlobProvider,
         caption: Option<String>,
-        data: ByteBuf,
     },
-    /// A further chunk of the file whose start had envelope id `file`.
-    FileChunk {
-        file: ByteArray<32>,
-        index: u32,
-        data: ByteBuf,
-    },
+}
+
+/// How to reach the blobs endpoint that serves a file (see [`crate::blobs`]): its iroh endpoint
+/// id, plus the relay URLs and direct socket addresses it had when the offer was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobProvider {
+    pub endpoint: ByteArray<32>,
+    pub relays: Vec<String>,
+    pub addrs: Vec<String>,
 }
 
 /// Published (signed, unencrypted) on an invite's knock topic by someone who holds the invite
@@ -131,10 +139,17 @@ mod tests {
 
     #[test]
     fn cbor_round_trip() {
-        let wire = Wire::FileChunk {
-            file: ByteArray::new([3; 32]),
-            index: 2,
-            data: ByteBuf::from(vec![1, 2, 3]),
+        let wire = Wire::File {
+            name: "report.pdf".into(),
+            size: 3,
+            blob: ByteArray::new([3; 32]),
+            key: ByteArray::new([4; 32]),
+            provider: BlobProvider {
+                endpoint: ByteArray::new([5; 32]),
+                relays: Vec::new(),
+                addrs: vec!["127.0.0.1:1".into()],
+            },
+            caption: None,
         };
         let bytes = encode(&wire).unwrap();
         assert_eq!(decode::<Wire>(&bytes).unwrap(), wire);

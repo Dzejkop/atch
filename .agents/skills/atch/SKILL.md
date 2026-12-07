@@ -95,13 +95,25 @@ Message shape:
 ## Files
 
 ```bash
-atch --json send ops --file ./report.pdf              # max 4 MiB, end-to-end encrypted
-atch --json recv                                       # message has "file":{"name","size","blake3"}
+atch --json send ops --file ./report.pdf              # any size, end-to-end encrypted
+atch --json recv                                       # message has "file":{"name","size","status"}
 atch --json file save 8739e5cf --out ./downloads/      # -> {"path":"…/report.pdf","file":{…}}
+atch --json file save 8739e5cf --timeout 5m            # wait longer for a big file (default 60s)
 ```
 
-The file is delivered only after all chunks arrived and the BLAKE3 hash matched. `file
-save` refuses to overwrite an existing file (or anything at the target name, such as a symlink).
+A file message arrives like any other (with offline catch-up), but it only *offers* the file:
+the encrypted content is fetched directly from the **sender**, which must be online for that.
+`file.status` says how far that got: `offered` (not fetched yet), `fetching`, `ready` (here;
+saving works with the sender offline), `failed` (last attempt failed, usually because the
+sender is offline; retried in the background, on daemon start and by `file save`). Files up
+to 1 GiB (`--auto-fetch-max <bytes>` / `ATCH_AUTO_FETCH_MAX` on the daemon) are fetched in
+the background as soon as they arrive; larger ones when you run `file save`.
+
+`file save` fetches if needed, then decrypts and checks the whole file before it appears at
+the target. If the sender cannot be reached it fails with exit code 8 (`unavailable`): try
+again later. If the fetch is still running at `--timeout`, it exits 3 and the fetch
+continues. It refuses to overwrite an existing file (or anything at the target name, such
+as a symlink).
 
 ## Rooms and members
 
@@ -125,7 +137,8 @@ Room states: `joining`, `joined`, `ejected` (you were removed), `left`. A room's
 
 Security in short: contents are end-to-end encrypted to the members at send time (Olm +
 XChaCha20-Poly1305); membership (who is in the room, adds, removals) is visible to anyone
-who knows the room id; the owner is trusted with membership and members' keys; removal takes
+who knows the room id; the owner decides membership but cannot substitute members' keys (each
+member signs its own); file contents are fetched from the sender's endpoint; removal takes
 effect for each sender once it has seen it. See the README, "Security properties and
 limits".
 
@@ -137,8 +150,8 @@ atch daemon start | stop | run      # run = foreground, logs to stderr
 
 Logs of the background daemon: `$ATCH_HOME/daemon.log`. Network flags/env, applied when a
 daemon starts: `--relay <url>[,<url>]|none` (`ATCH_RELAY`, default n0's public relay),
-`--no-mdns` (`ATCH_NO_MDNS`), `--network <name>` (`ATCH_NETWORK`). Restart the daemon to
-change them.
+`--no-mdns` (`ATCH_NO_MDNS`), `--network <name>` (`ATCH_NETWORK`), `--auto-fetch-max
+<bytes>` (`ATCH_AUTO_FETCH_MAX`). Restart the daemon to change them.
 
 ## Exit codes
 
@@ -147,8 +160,9 @@ change them.
 | 0 | | success |
 | 1 | `error` | other error |
 | 2 | `invalid_argument` | bad arguments, bad invite code, ambiguous target |
-| 3 | `timeout` | `recv`/`room join` waited `--timeout` without result |
+| 3 | `timeout` | `recv`/`room join`/`file save` waited `--timeout` without result |
 | 4 | `not_found` | unknown room/member/message |
 | 5 | `not_permitted` | not the owner, not admitted yet, removed from room |
 | 6 | `daemon_unavailable` | daemon could not be started or reached |
 | 7 | `not_initialized` | run `atch init` first |
+| 8 | `unavailable` | a peer is needed but offline (`file save` while the sender is); retry later |

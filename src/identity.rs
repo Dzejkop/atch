@@ -135,8 +135,12 @@ mod tests {
         assert_eq!(loaded.id(), identity.id());
         assert_eq!(loaded.name(), "alice");
         assert_eq!(
-            Account::load(loaded.olm()).unwrap().keys(),
-            Account::load(identity.olm()).unwrap().keys()
+            Account::load(loaded.olm(), loaded.node_key())
+                .unwrap()
+                .keys(),
+            Account::load(identity.olm(), identity.node_key())
+                .unwrap()
+                .keys()
         );
     }
 }

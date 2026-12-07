@@ -40,15 +40,26 @@ pub struct Peer {
     pub name: String,
     dir: TempDir,
     network: String,
+    /// Extra environment for every `atch` run (and so for the daemon it starts).
+    env: Vec<(String, String)>,
 }
 
 impl Peer {
     /// Creates and initialises a peer (the daemon starts on first use).
     pub async fn new(network: &str, name: &str) -> Peer {
+        Peer::with_env(network, name, &[]).await
+    }
+
+    /// Like [`Self::new`], with extra environment variables (e.g. `ATCH_AUTO_FETCH_MAX`).
+    pub async fn with_env(network: &str, name: &str, env: &[(&str, &str)]) -> Peer {
         let peer = Peer {
             name: name.to_owned(),
             dir: tempfile::Builder::new().prefix("atch").tempdir().unwrap(),
             network: network.to_owned(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
         };
         peer.ok(&["init", "--name", name]).await;
         peer
@@ -254,6 +265,8 @@ impl Peer {
             .env("ATCH_NETWORK", &self.network)
             .env_remove("ATCH_HOME")
             .env_remove("ATCH_NO_MDNS")
+            .env_remove("ATCH_AUTO_FETCH_MAX")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .kill_on_drop(true);
         command
     }

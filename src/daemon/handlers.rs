@@ -4,14 +4,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_bytes::{ByteArray, ByteBuf};
+use serde_bytes::ByteArray;
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
 
 use super::Daemon;
 use super::errors::{internal, invalid, not_permitted};
-use super::files::file_info;
 use crate::ids::{MessageId, RoomId};
 use crate::invite::InviteCode;
 use crate::model::{
@@ -19,17 +18,17 @@ use crate::model::{
     Status, clean_name,
 };
 use crate::resolve::{Candidate, resolve};
-use crate::rpc::{ErrorKind, FileSaved, Request, RoomCreated, RpcError};
+use crate::rpc::{ErrorKind, Request, RoomCreated, RpcError};
 use crate::store::{NewMessage, RoomRow, now_ms};
 use crate::wire::{RoomOp, Wire};
-use crate::{crypto, files, wire};
+use crate::{crypto, wire};
 
 /// Lifetime and uses of the invite minted together with a new room.
 const CREATE_INVITE_TTL: Duration = Duration::from_secs(3600);
 const CREATE_INVITE_USES: u32 = 1;
 
 /// Longest text message; longer content should be sent with `--file`.
-const MAX_TEXT_BYTES: usize = files::CHUNK_SIZE;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 impl Daemon {
     /// Dispatches every request except `recv`, `subscribe` and `shutdown`, which need the
@@ -71,7 +70,14 @@ impl Daemon {
                 limit,
                 before,
             } => json(self.msg_list(&room, limit, before.as_deref()).await?),
-            Request::FileSave { message, out } => json(self.file_save(&message, &out).await?),
+            Request::FileSave {
+                message,
+                out,
+                timeout_ms,
+            } => {
+                let id = self.resolve_message(&message).await?;
+                json(self.file_save(id, &out, timeout_ms).await?)
+            }
             Request::MarkUnread { messages } => {
                 self.store.mark_unread(&messages).await?;
                 json(())
@@ -338,68 +344,6 @@ impl Daemon {
         Ok(message)
     }
 
-    /// Sends a file as a start envelope plus one envelope per further chunk, all sealed and
-    /// queued together with our own copy of the message.
-    async fn send_file(
-        &self,
-        room: RoomId,
-        path: &Path,
-        caption: Option<String>,
-    ) -> Result<Message, RpcError> {
-        if !path.is_absolute() {
-            return Err(invalid("file path must be absolute"));
-        }
-        let data = tokio::fs::read(path)
-            .await
-            .map_err(|err| invalid(format!("cannot read {}: {err}", path.display())))?;
-        let chunks = files::split(&data)?;
-        let hash = *blake3::hash(&data).as_bytes();
-        let name = files::sanitize_name(&path.file_name().unwrap_or_default().to_string_lossy());
-
-        let start = crypto::random_id()?;
-        let mut bodies = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
-            let part = ByteBuf::from(chunk.to_vec());
-            let (id, wire) = match index {
-                0 => (
-                    start,
-                    Wire::FileStart {
-                        name: name.clone(),
-                        size: data.len() as u64,
-                        blake3: ByteArray::new(hash),
-                        chunks: chunks.len() as u32,
-                        caption: caption.clone(),
-                        data: part,
-                    },
-                ),
-                _ => (
-                    crypto::random_id()?,
-                    Wire::FileChunk {
-                        file: ByteArray::new(start),
-                        index: index as u32,
-                        data: part,
-                    },
-                ),
-            };
-            bodies.push((id, wire::encode(&wire)?));
-        }
-        let id = MessageId::derive(room, self.me(), &start);
-        self.store_file(id, &data)
-            .await
-            .map_err(|err| internal(format!("cannot store file: {err}")))?;
-        let new = NewMessage {
-            id,
-            room,
-            author: self.me(),
-            sent_at_ms: now_ms(),
-            text: caption,
-            file: Some(file_info(name, &data)),
-        };
-        self.send_bodies(room, bodies, Some(new))
-            .await?
-            .ok_or_else(|| internal("sent message vanished"))
-    }
-
     /// See [`Request::Recv`]. Gives up quietly (claiming nothing) if the client hangs up.
     pub(super) async fn recv(
         &self,
@@ -457,28 +401,6 @@ impl Daemon {
             .store
             .list_messages(row.id, limit.clamp(1, 1000), before)
             .await?)
-    }
-
-    async fn file_save(&self, message: &str, out: &Path) -> Result<FileSaved, RpcError> {
-        let id = self.resolve_message(message).await?;
-        let message = self
-            .store
-            .message(id)
-            .await?
-            .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "message not found"))?;
-        let file = message
-            .file
-            .ok_or_else(|| invalid(format!("message {} has no file", id.short())))?;
-        if !out.is_absolute() {
-            return Err(invalid("output path must be absolute"));
-        }
-        let target = if out.is_dir() {
-            out.join(&file.name)
-        } else {
-            out.to_owned()
-        };
-        save_copy(&self.home.files_dir().join(id.to_hex()), &target).await?;
-        Ok(FileSaved { path: target, file })
     }
 
     async fn resolve_room(&self, query: &str) -> Result<RoomRow, RpcError> {
@@ -545,58 +467,15 @@ fn resolve_member(query: &str, members: Vec<Member>) -> Result<Member, RpcError>
     Ok(resolve("member", query, &candidates)?)
 }
 
-/// Copies `source` to a new file at `target`. Refuses to overwrite anything, including a
-/// symlink placed at `target` (`O_CREAT | O_EXCL` never follows one), and removes a partial copy
-/// if writing fails.
-async fn save_copy(source: &Path, target: &Path) -> Result<(), RpcError> {
-    let mut input = tokio::fs::File::open(source)
-        .await
-        .map_err(|err| internal(format!("cannot read stored file: {err}")))?;
-    let mut output = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)
-        .await
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(invalid(format!(
-                "{} already exists; refusing to overwrite",
-                target.display()
-            )));
-        }
-        Err(err) => {
-            return Err(internal(format!(
-                "cannot write {}: {err}",
-                target.display()
-            )));
-        }
-    };
-    let copied = async {
-        tokio::io::copy(&mut input, &mut output).await?;
-        output.sync_all().await
-    }
-    .await;
-    if let Err(err) = copied {
-        drop(output);
-        let _ = tokio::fs::remove_file(target).await;
-        return Err(internal(format!(
-            "cannot write {}: {err}",
-            target.display()
-        )));
-    }
-    Ok(())
-}
-
 fn json<T: Serialize>(value: T) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|err| internal(err.to_string()))
 }
 
-fn deadline(timeout_ms: Option<u64>) -> Option<Instant> {
+pub(super) fn deadline(timeout_ms: Option<u64>) -> Option<Instant> {
     timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms))
 }
 
-async fn sleep_until(deadline: Option<Instant>) {
+pub(super) async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,

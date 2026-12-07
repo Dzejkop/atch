@@ -34,7 +34,7 @@ use knock::{KnockSlot, Role};
 use room::RoomSlot;
 use slots::Slots;
 
-pub use key::NodeKey;
+pub use key::{NodeKey, verify};
 
 /// How the node reaches other nodes.
 #[derive(Clone, Debug)]

@@ -1,8 +1,9 @@
 //! Who gets added to rooms we own: invites and knocks.
 //!
-//! A joiner publishes a knock, signed by its identity and carrying its encryption keys, on the
-//! topic of a live invite (proof it holds the code). The owner adds it with an `Add` operation
-//! that embeds those keys, so every member can encrypt to it as soon as it sees the `Add`. The
+//! A joiner publishes a knock, signed by its identity and carrying its encryption keys (which it
+//! signed too), on the topic of a live invite (proof it holds the code). The owner checks the
+//! keys' signature and adds it with an `Add` operation that embeds those keys, so every member
+//! can encrypt to it as soon as it sees the `Add`. The
 //! owner's room may not be ready yet when a knock arrives (right after a restart), so the room
 //! becoming ready re-checks the knocks that are still waiting ([`Daemon::admit_waiting`]).
 //!
@@ -129,6 +130,10 @@ impl Daemon {
             return Ok(());
         }
         if member == self.me() {
+            return Ok(());
+        }
+        if let Err(err) = keys.verify(member) {
+            warn!(invite = %invite.short(), "ignoring a knock: {err}");
             return Ok(());
         }
         self.store

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep};
 
-use super::{CliError, Exit, NetArgs};
+use super::{CliError, DaemonArgs, Exit};
 use crate::home::Home;
 use crate::identity::Identity;
 use crate::rpc::Client;
@@ -23,7 +23,7 @@ const POLL: Duration = Duration::from_millis(50);
 /// Several CLI processes may need the daemon at once. They take turns on `daemon.start.lock`:
 /// the first one spawns the daemon and waits until it answers `status`; the others wait for
 /// the lock (within the same deadline) and then find it running.
-pub async fn ensure_running(home: &Home, net: &NetArgs) -> Result<Client, CliError> {
+pub async fn ensure_running(home: &Home, settings: &DaemonArgs) -> Result<Client, CliError> {
     let client = Client::new(home);
     if client.status().await.is_ok() {
         return Ok(client);
@@ -61,7 +61,7 @@ pub async fn ensure_running(home: &Home, net: &NetArgs) -> Result<Client, CliErr
     let mut child = Command::new(exe)
         .arg("--home")
         .arg(home.root())
-        .args(net.to_args())
+        .args(settings.to_args())
         .args(["daemon", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

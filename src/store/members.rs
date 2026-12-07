@@ -28,14 +28,16 @@ impl Store {
             None => {
                 sqlx::query(
                     "INSERT INTO members
-                        (room_id, member_id, state, identity_key, fallback_key, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?)",
+                        (room_id, member_id, state, identity_key, fallback_key, key_signature,
+                         updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(room.to_hex())
                 .bind(member.to_hex())
                 .bind(MemberState::Pending.as_str())
                 .bind(keys.identity.as_slice())
                 .bind(keys.fallback.as_slice())
+                .bind(keys.signature.as_slice())
                 .bind(now_ms() as i64)
                 .execute(&mut *tx.tx)
                 .await?;
@@ -43,11 +45,12 @@ impl Store {
             Some(MemberState::Member) => {}
             Some(_) => {
                 sqlx::query(
-                    "UPDATE members SET identity_key = ?, fallback_key = ?
+                    "UPDATE members SET identity_key = ?, fallback_key = ?, key_signature = ?
                      WHERE room_id = ? AND member_id = ?",
                 )
                 .bind(keys.identity.as_slice())
                 .bind(keys.fallback.as_slice())
+                .bind(keys.signature.as_slice())
                 .bind(room.to_hex())
                 .bind(member.to_hex())
                 .execute(&mut *tx.tx)
@@ -74,7 +77,8 @@ impl Store {
         member: MemberId,
     ) -> Result<Option<MemberKeys>, StoreError> {
         let row = sqlx::query(
-            "SELECT identity_key, fallback_key FROM members WHERE room_id = ? AND member_id = ?",
+            "SELECT identity_key, fallback_key, key_signature FROM members
+             WHERE room_id = ? AND member_id = ?",
         )
         .bind(room.to_hex())
         .bind(member.to_hex())
@@ -158,12 +162,14 @@ impl Tx {
                 };
                 sqlx::query(
                     "INSERT INTO members
-                        (room_id, member_id, state, access, identity_key, fallback_key, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (room_id, member_id, state, access, identity_key, fallback_key,
+                         key_signature, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                      ON CONFLICT (room_id, member_id) DO UPDATE SET
                         state = excluded.state, access = excluded.access,
                         identity_key = excluded.identity_key,
-                        fallback_key = excluded.fallback_key, left_at = NULL,
+                        fallback_key = excluded.fallback_key,
+                        key_signature = excluded.key_signature, left_at = NULL,
                         updated_at = excluded.updated_at",
                 )
                 .bind(room.to_hex())
@@ -172,6 +178,7 @@ impl Tx {
                 .bind(access.as_str())
                 .bind(keys.identity.as_slice())
                 .bind(keys.fallback.as_slice())
+                .bind(keys.signature.as_slice())
                 .bind(now)
                 .execute(&mut *self.tx)
                 .await?;
@@ -246,7 +253,7 @@ async fn roster(conn: &mut SqliteConnection, room: RoomId) -> Result<Option<Rost
     };
     let mut roster = Roster::new(parse("rooms.owner", owner)?);
     let rows = sqlx::query(
-        "SELECT member_id, state, identity_key, fallback_key FROM members
+        "SELECT member_id, state, identity_key, fallback_key, key_signature FROM members
          WHERE room_id = ? AND state IN ('member', 'removed', 'left')",
     )
     .bind(room.to_hex())
@@ -272,21 +279,24 @@ async fn roster(conn: &mut SqliteConnection, room: RoomId) -> Result<Option<Rost
 fn keys(row: &SqliteRow) -> Result<Option<MemberKeys>, StoreError> {
     let identity: Option<Vec<u8>> = row.try_get("identity_key")?;
     let fallback: Option<Vec<u8>> = row.try_get("fallback_key")?;
-    let (Some(identity), Some(fallback)) = (identity, fallback) else {
+    let signature: Option<Vec<u8>> = row.try_get("key_signature")?;
+    let (Some(identity), Some(fallback), Some(signature)) = (identity, fallback, signature) else {
         return Ok(None);
     };
-    let array = |bytes: Vec<u8>| {
-        <[u8; 32]>::try_from(bytes)
-            .map(ByteArray::new)
-            .map_err(|bytes| StoreError::Corrupt {
-                column: "members.identity_key",
-                value: format!("{} bytes", bytes.len()),
-            })
-    };
     Ok(Some(MemberKeys {
-        identity: array(identity)?,
-        fallback: array(fallback)?,
+        identity: array("members.identity_key", identity)?,
+        fallback: array("members.fallback_key", fallback)?,
+        signature: array("members.key_signature", signature)?,
     }))
+}
+
+fn array<const N: usize>(column: &'static str, bytes: Vec<u8>) -> Result<ByteArray<N>, StoreError> {
+    <[u8; N]>::try_from(bytes)
+        .map(ByteArray::new)
+        .map_err(|bytes| StoreError::Corrupt {
+            column,
+            value: format!("{} bytes", bytes.len()),
+        })
 }
 
 fn state(value: String) -> Result<MemberState, StoreError> {
@@ -305,6 +315,8 @@ mod tests {
         MemberKeys {
             identity: ByteArray::new([byte; 32]),
             fallback: ByteArray::new([byte; 32]),
+            // The store keeps keys as given; signatures are checked before they get here.
+            signature: ByteArray::new([byte; 64]),
         }
     }
 

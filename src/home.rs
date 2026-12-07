@@ -8,7 +8,9 @@
 //! atch.db         messages, rooms, members, invites (plaintext SQLite); Olm sessions (encrypted
 //!                 under a key in identity.json)
 //! p2panda.db      p2panda's operations (encrypted message bodies, plaintext membership)
-//! files/          received and sent file contents, by message id
+//! blobs/          iroh-blobs store: encrypted file contents (ours and fetched ones)
+//! blobs.key       secret key of the endpoint that serves and fetches blobs (0600)
+//! blobs.port      UDP ports that endpoint rebinds after a restart
 //! daemon.sock     RPC socket (0600)
 //! daemon.lock     held by the running daemon
 //! daemon.start.lock  held by a CLI while it starts the daemon
@@ -111,7 +113,7 @@ impl Home {
 
     /// Creates the directory tree with owner-only permissions.
     pub fn ensure(&self) -> Result<(), HomeError> {
-        for dir in [self.root.clone(), self.files_dir()] {
+        for dir in [self.root.clone(), self.blobs_dir()] {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -138,8 +140,12 @@ impl Home {
         self.root.join("p2panda.db")
     }
 
-    pub fn files_dir(&self) -> PathBuf {
-        self.root.join("files")
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+
+    pub fn blobs_key(&self) -> PathBuf {
+        self.root.join("blobs.key")
     }
 
     pub fn socket(&self) -> PathBuf {

@@ -8,13 +8,14 @@ use std::sync::Arc;
 use serde_bytes::ByteArray;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::Daemon;
+use super::{Config, Daemon};
+use crate::blobs::Blobs;
 use crate::crypto::{self, Account, AccountSecret, Recipient, Sessions};
 use crate::home::Home;
 use crate::identity::Identity;
 use crate::ids::{MemberId, RoomId};
 use crate::model::{MemberState, RoomState};
-use crate::node::{NetworkConfig, Node, NodeEvent};
+use crate::node::{NetworkConfig, Node, NodeEvent, NodeKey};
 use crate::store::Store;
 use crate::wire::{self, MemberKeys, RoomOp, Wire};
 
@@ -27,10 +28,11 @@ struct Remote {
 }
 
 impl Remote {
-    fn new(byte: u8) -> Self {
+    fn new() -> Self {
+        let key = NodeKey::generate();
         Remote {
-            id: MemberId::from_bytes([byte; 32]),
-            olm: Account::load(&AccountSecret::generate().unwrap()).unwrap(),
+            id: key.id(),
+            olm: Account::load(&AccountSecret::generate().unwrap(), &key).unwrap(),
             sessions: HashMap::new(),
             seq: 0,
         }
@@ -91,7 +93,7 @@ async fn daemon(dir: &tempfile::TempDir) -> (Arc<Daemon>, UnboundedReceiver<Node
     home.ensure().unwrap();
     let identity = Identity::generate("bob".into()).unwrap();
     let store = Store::open(&home.atch_db(), identity.id()).await.unwrap();
-    let olm = Account::load(identity.olm()).unwrap();
+    let olm = Account::load(identity.olm(), identity.node_key()).unwrap();
     let network = NetworkConfig {
         network: format!("atch-receive-test-{}", identity.id()),
         relays: Vec::new(),
@@ -100,7 +102,15 @@ async fn daemon(dir: &tempfile::TempDir) -> (Arc<Daemon>, UnboundedReceiver<Node
     let (node, events) = Node::spawn(identity.node_key(), &home.p2panda_db(), &network)
         .await
         .unwrap();
-    let daemon = Daemon::new(home, store, node, network, identity, olm);
+    let blobs = Blobs::spawn(&home.blobs_dir(), &home.blobs_key(), &[])
+        .await
+        .unwrap();
+    let config = Config {
+        network,
+        auto_fetch_max: 0,
+    };
+    // Nothing is fetched here: the fetcher's queue is dropped.
+    let (daemon, _) = Daemon::new(home, store, node, blobs, config, identity, olm);
     (Arc::new(daemon), events)
 }
 
@@ -118,7 +128,7 @@ impl Room {
     async fn new() -> Room {
         let dir = tempfile::tempdir().unwrap();
         let (daemon, events) = daemon(&dir).await;
-        let mut owner = Remote::new(0xa0);
+        let mut owner = Remote::new();
         let nonce = [7; 32];
         let id = RoomId::derive(owner.id, &nonce);
         daemon
@@ -179,7 +189,7 @@ impl Room {
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_before_the_add_are_parked_then_delivered_in_order() {
     let mut room = Room::new().await;
-    let mut carol = Remote::new(0xc0);
+    let mut carol = Remote::new();
     let to = [(room.owner.id, room.owner.keys()), room.bob];
     let first = carol.text(room.id, &to, "first");
     let second = carol.text(room.id, &to, "second");
@@ -205,7 +215,7 @@ async fn messages_before_the_add_are_parked_then_delivered_in_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn removed_members_are_not_heard() {
     let mut room = Room::new().await;
-    let mut carol = Remote::new(0xc0);
+    let mut carol = Remote::new();
     let to = [(room.owner.id, room.owner.keys()), room.bob];
     let add_carol = room.owner.next(add(carol.id, carol.keys()));
     room.feed(add_carol).await;
@@ -228,8 +238,8 @@ async fn removed_members_are_not_heard() {
 #[tokio::test(flavor = "multi_thread")]
 async fn membership_operations_from_members_are_ignored() {
     let mut room = Room::new().await;
-    let mut carol = Remote::new(0xc0);
-    let dave = Remote::new(0xd0);
+    let mut carol = Remote::new();
+    let dave = Remote::new();
     let add_carol = room.owner.next(add(carol.id, carol.keys()));
     room.feed(add_carol).await;
 

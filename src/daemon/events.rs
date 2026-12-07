@@ -8,7 +8,6 @@
 //! database, the file store, corrupted keys); network-side failures (publishing, admitting) are
 //! logged and retried by later events.
 
-use std::io;
 use std::sync::PoisonError;
 use std::time::Duration;
 
@@ -38,8 +37,6 @@ pub(super) enum EventError {
     Crypto(#[from] CryptoError),
     #[error(transparent)]
     Wire(#[from] WireError),
-    #[error("cannot store file: {0}")]
-    Io(#[from] io::Error),
     #[error("not permitted: {0}")]
     NotPermitted(String),
     #[error("timed out waiting for our own operation to be processed")]
@@ -83,9 +80,11 @@ impl Daemon {
         Ok(())
     }
 
-    /// Picks up work a previous run left unfinished: our unpublished messages and parked
-    /// messages whose authors are members by now. Failures are logged; the work stays queued.
+    /// Picks up work a previous run left unfinished: our unpublished messages, parked
+    /// messages whose authors are members by now, and files not fetched yet. Failures are
+    /// logged; the work stays queued.
     pub(super) async fn resume(&self) {
+        self.resume_fetches().await;
         if let Err(err) = self.flush_outbox().await {
             warn!("cannot publish queued messages: {err}");
         }

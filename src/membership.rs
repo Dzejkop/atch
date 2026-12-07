@@ -5,6 +5,9 @@
 //! arrive in the order the owner wrote them and need no conflict resolution. The one thing
 //! anyone else may do is [`RoomOp::Leave`] for themselves.
 //!
+//! The keys in a `Create` or `Add` must be signed by the member they are for (see
+//! [`MemberKeys::verify`]): the owner relays a member's keys but cannot substitute its own.
+//!
 //! [`Roster::apply`] is the whole rule set; the daemon loads a roster from its database, applies
 //! one operation and stores the [`Change`].
 
@@ -46,6 +49,8 @@ pub enum Ignored {
     NoChange,
     /// The owner cannot remove itself (it may leave).
     RemovesOwner,
+    /// The keys in a `Create` or `Add` are not signed by the member they are for.
+    BadKeySignature,
     /// Not a membership operation.
     NotMembership,
 }
@@ -98,6 +103,8 @@ impl Roster {
                     Err(Ignored::NotOwner)
                 } else if self.created {
                     Err(Ignored::AlreadyCreated)
+                } else if keys.verify(author).is_err() {
+                    Err(Ignored::BadKeySignature)
                 } else {
                     Ok(Change::Added {
                         member: author,
@@ -110,6 +117,9 @@ impl Roster {
                 let member = MemberId::from_bytes(member.into_array());
                 if self.is_member(member) {
                     return Err(Ignored::NoChange);
+                }
+                if keys.verify(member).is_err() {
+                    return Err(Ignored::BadKeySignature);
                 }
                 Ok(Change::Added {
                     member,
@@ -136,31 +146,47 @@ impl Roster {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use serde_bytes::ByteArray;
 
     use super::*;
+    use crate::crypto::{Account, AccountSecret};
+    use crate::node::NodeKey;
 
-    fn id(byte: u8) -> MemberId {
-        MemberId::from_bytes([byte; 32])
+    /// Real identities, so their keys carry valid signatures; `id(n)`/`keys(n)` is person `n`.
+    static PEOPLE: LazyLock<Vec<(MemberId, MemberKeys)>> = LazyLock::new(|| {
+        (0..5)
+            .map(|_| {
+                let key = NodeKey::generate();
+                let account = Account::load(&AccountSecret::generate().unwrap(), &key).unwrap();
+                (key.id(), account.keys())
+            })
+            .collect()
+    });
+
+    fn id(n: usize) -> MemberId {
+        PEOPLE[n].0
     }
 
-    fn keys(byte: u8) -> MemberKeys {
-        MemberKeys {
-            identity: ByteArray::new([byte; 32]),
-            fallback: ByteArray::new([byte + 100; 32]),
-        }
+    fn keys(n: usize) -> MemberKeys {
+        PEOPLE[n].1
     }
 
-    fn add(member: u8) -> RoomOp {
+    fn add(member: usize) -> RoomOp {
+        add_with(member, keys(member))
+    }
+
+    fn add_with(member: usize, keys: MemberKeys) -> RoomOp {
         RoomOp::Add {
-            member: ByteArray::new([member; 32]),
-            keys: keys(member),
+            member: ByteArray::new(*id(member).as_bytes()),
+            keys,
         }
     }
 
-    fn remove(member: u8) -> RoomOp {
+    fn remove(member: usize) -> RoomOp {
         RoomOp::Remove {
-            member: ByteArray::new([member; 32]),
+            member: ByteArray::new(*id(member).as_bytes()),
         }
     }
 
@@ -204,6 +230,30 @@ mod tests {
     }
 
     #[test]
+    fn keys_must_be_signed_by_their_member() {
+        // The owner cannot create the room with keys someone else signed.
+        let mut roster = Roster::new(id(1));
+        assert_eq!(
+            roster.apply(id(1), &RoomOp::Create { keys: keys(2) }),
+            Err(Ignored::BadKeySignature)
+        );
+        let mut roster = created();
+        // Nor add a member with keys of its own (or anyone else's) choosing.
+        assert_eq!(
+            roster.apply(id(1), &add_with(2, keys(1))),
+            Err(Ignored::BadKeySignature)
+        );
+        let mut tampered = keys(2);
+        tampered.fallback = keys(1).fallback;
+        assert_eq!(
+            roster.apply(id(1), &add_with(2, tampered)),
+            Err(Ignored::BadKeySignature)
+        );
+        assert!(!roster.is_member(id(2)));
+        assert!(roster.apply(id(1), &add(2)).is_ok());
+    }
+
+    #[test]
     fn remove_and_leave() {
         let mut roster = created();
         roster.apply(id(1), &add(2)).unwrap();
@@ -234,18 +284,14 @@ mod tests {
         let mut roster = created();
         roster.apply(id(1), &add(2)).unwrap();
         roster.apply(id(1), &remove(2)).unwrap();
-        let readd = RoomOp::Add {
-            member: ByteArray::new([2; 32]),
-            keys: keys(9),
-        };
         assert_eq!(
-            roster.apply(id(1), &readd),
+            roster.apply(id(1), &add(2)),
             Ok(Change::Added {
                 member: id(2),
-                keys: keys(9)
+                keys: keys(2)
             })
         );
-        assert_eq!(roster.members[&id(2)], keys(9));
+        assert_eq!(roster.members[&id(2)], keys(2));
     }
 
     #[test]

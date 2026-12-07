@@ -273,6 +273,8 @@ mod tests {
         let keys = MemberKeys {
             identity: [1; 32].into(),
             fallback: [2; 32].into(),
+            // The store keeps keys as given; signatures are checked before they get here.
+            signature: [3; 64].into(),
         };
         store.insert_invite(invite, room, 10_000, 1).await.unwrap();
         store.record_knock(invite, bob, 100).await.unwrap();

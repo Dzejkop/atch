@@ -2,7 +2,10 @@
 //! network, database or p2panda in sight. This is the only module that touches `vodozemac`.
 //!
 //! - [`Account`]: one Olm account per identity (Curve25519 identity key plus one fallback key,
-//!   never rotated), persisted as an [`AccountSecret`] inside `identity.json`.
+//!   never rotated), persisted as an [`AccountSecret`] inside `identity.json`. Its public keys
+//!   are published signed by the member key (see `keys.rs`); keys are only used once verified.
+//!   Sessions use Olm's version 2 configuration (full 32-byte message MACs; version 1 truncates
+//!   them to 8 bytes for compatibility with libolm, which atch does not need).
 //! - [`Sessions`]: the Olm double-ratchet sessions with one peer *in one room*. Sessions are
 //!   per (room, peer) rather than per peer because each room is its own set of p2panda logs:
 //!   everything A encrypts for B in a room then travels in A's single log of that room, which
@@ -17,12 +20,14 @@
 
 mod account;
 mod envelope;
+mod keys;
 mod sessions;
 
 use thiserror::Error;
 
 pub use account::{Account, AccountSecret};
 pub use envelope::{Opened, Recipient};
+pub use keys::KeySignatureError;
 pub use sessions::Sessions;
 
 /// Most sessions kept per (room, peer); the least recently used one is dropped beyond this.
@@ -40,11 +45,19 @@ pub enum CryptoError {
     Encrypt(String),
     #[error("cannot start a session: {0}")]
     Session(String),
+    /// Our own records hold keys their member did not sign (they are verified on entry).
+    #[error(transparent)]
+    UnsignedKeys(#[from] KeySignatureError),
 }
 
 /// A fresh random 32-byte id: an envelope id (see [`crate::wire::Envelope::id`]) or a room's
 /// nonce (see [`crate::ids::RoomId::derive`]).
 pub fn random_id() -> Result<[u8; 32], CryptoError> {
+    random()
+}
+
+/// A fresh random 32-byte secret key (a file's content key, see [`crate::files`]).
+pub fn random_key() -> Result<[u8; 32], CryptoError> {
     random()
 }
 

@@ -1,176 +1,162 @@
-//! Chunking and reassembly rules for files sent inside rooms.
+//! Files: the encrypted form their content travels and is stored in, and file name rules.
 //!
-//! A file of `size` bytes is split into `ceil(size / CHUNK_SIZE)` chunks (at least one, so an
-//! empty file is a single empty chunk). Each chunk becomes one encrypted room message. The
-//! receiver stores chunks as they arrive and only delivers the message once every chunk is
-//! present and the BLAKE3 hash of the concatenation matches the hash announced in the first
-//! chunk, so a message never refers to a partial or corrupted file.
+//! A file is encrypted under a fresh random 32-byte key (one key per file, never reused) with
+//! the STREAM construction (Hoang, Reyhanitabar, Rogaway, Vizár 2015) over ChaCha20-Poly1305:
+//! the plaintext is cut into [`SEGMENT`]-byte segments (the last one shorter, possibly empty),
+//! and segment `i` is sealed under the nonce `0⁷ ‖ i (32-bit big-endian) ‖ last`, where `last`
+//! is 1 only for the final segment. Every segment thus authenticates its position and whether
+//! it ends the file, so reordering, truncation (also at a segment boundary) and appended data are
+//! all detected. An empty file is one empty final segment.
 //!
-//! Senders are untrusted room members, so the receiver checks every part on arrival (the
-//! announcement is consistent and within the size limit, each chunk has exactly the length its
-//! index implies) and bounds what it buffers per sender: at most [`MAX_PENDING_TRANSFERS`]
-//! unfinished files and [`MAX_PENDING_BYTES`] of chunks, dropped after [`INCOMPLETE_TTL_MS`].
+//! Encryption and decryption stream (one segment in memory at a time). The ciphertext is a blob
+//! (see [`crate::blobs`]); the key and the plaintext size travel only inside the encrypted room
+//! message that offers the file.
 
+use std::io;
+
+use bytes::Bytes;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use futures::Stream;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Bytes of file content per operation.
-///
-/// 256 KiB keeps each operation small enough to process and sync quickly (see the size
-/// measurements in the README) while keeping per-operation overhead negligible.
-pub const CHUNK_SIZE: usize = 256 * 1024;
+/// Plaintext bytes per segment.
+pub const SEGMENT: usize = 64 * 1024;
 
-/// Largest file atch will send.
-///
-/// Deliberately small: every chunk stays in the sender's room log forever and is synced to
-/// (and stored by) every member, including members who join later and cannot read it.
-pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024;
+/// Authentication tag bytes per segment.
+const TAG: usize = 16;
 
-/// Most chunks a file can have.
-pub const MAX_CHUNKS: u32 = MAX_FILE_SIZE.div_ceil(CHUNK_SIZE as u64) as u32;
-
-/// Unfinished files one sender may have buffered in one room.
-pub const MAX_PENDING_TRANSFERS: u32 = 4;
-
-/// Bytes of chunks one sender may have buffered in one room (enough for
-/// [`MAX_PENDING_TRANSFERS`] files of maximum size).
-pub const MAX_PENDING_BYTES: u64 = MAX_PENDING_TRANSFERS as u64 * MAX_FILE_SIZE;
-
-/// Unfinished files (and chunks whose start never arrived) are dropped this long after their
-/// last part arrived. A sender's log is synced in order, so a gap this long means the sender
-/// stopped mid-file or the parts were never meant to form a file.
-pub const INCOMPLETE_TTL_MS: u64 = 24 * 3600 * 1000;
+/// Associated data of every segment.
+const AAD: &[u8] = b"atch 2026-12 file v1";
 
 /// Longest file name kept, in bytes.
 const MAX_NAME_LEN: usize = 200;
 
-/// A file was rejected.
-#[derive(Debug, Error, PartialEq, Eq)]
+/// File content could not be encrypted or decrypted.
+#[derive(Debug, Error)]
 pub enum FileError {
-    #[error("file is {size} bytes; the limit is {MAX_FILE_SIZE}")]
-    TooLarge { size: u64 },
-    #[error("file announces {expected} chunks but {actual} arrived")]
-    ChunkCount { expected: u32, actual: usize },
-    #[error("file announces {expected} bytes but chunks add up to {actual}")]
-    Size { expected: u64, actual: u64 },
-    #[error("file content does not match its announced BLAKE3 hash")]
-    Hash,
-    #[error("file announces {chunks} chunks for {size} bytes")]
-    Inconsistent { size: u64, chunks: u32 },
-    #[error("chunk {index} has {len} bytes, expected {expected:?}")]
-    BadChunk {
-        index: u32,
-        len: usize,
-        /// The length the index implies, if the index is valid at all.
-        expected: Option<usize>,
-    },
+    #[error("file is too large")]
+    TooLarge,
+    #[error("file changed while it was being read")]
+    Changed,
+    #[error("file content ends early")]
+    Truncated,
+    #[error("file content does not authenticate (corrupted, or not the offered file)")]
+    Corrupt,
+    #[error(transparent)]
+    Io(#[from] io::Error),
 }
 
-/// Number of chunks a file of `size` bytes is split into.
-pub fn chunk_count(size: u64) -> u64 {
-    size.div_ceil(CHUNK_SIZE as u64).max(1)
+/// Length of the ciphertext of a `size`-byte file.
+pub fn ciphertext_len(size: u64) -> u64 {
+    segments(size) * TAG as u64 + size
 }
 
-/// Checks the size limit and splits `data` into chunks (an empty file yields one empty chunk).
-pub fn split(data: &[u8]) -> Result<Vec<&[u8]>, FileError> {
-    let size = data.len() as u64;
-    if size > MAX_FILE_SIZE {
-        return Err(FileError::TooLarge { size });
-    }
-    if data.is_empty() {
-        return Ok(vec![data]);
-    }
-    Ok(data.chunks(CHUNK_SIZE).collect())
+fn segments(size: u64) -> u64 {
+    size.div_ceil(SEGMENT as u64).max(1)
 }
 
-/// What the first chunk announced about the whole file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Announced {
-    pub size: u64,
-    pub chunks: u32,
-    pub blake3: [u8; 32],
+/// Encrypts the `size` bytes `plaintext` yields, as a stream of ciphertext segments. The stream
+/// fails with [`FileError::Changed`] (as an I/O error) if `plaintext` is shorter or longer.
+pub fn encrypt(
+    key: [u8; 32],
+    size: u64,
+    plaintext: impl AsyncRead + Send + Unpin + 'static,
+) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static, FileError> {
+    let count = segments(size);
+    if count > u64::from(u32::MAX) {
+        return Err(FileError::TooLarge);
+    }
+    let state = (cipher(&key), plaintext, 0u64);
+    Ok(futures::stream::try_unfold(
+        state,
+        move |(cipher, mut plaintext, index)| async move {
+            if index == count {
+                // Anything left means the file grew while we read it.
+                return match plaintext.read(&mut [0; 1]).await? {
+                    0 => Ok(None),
+                    _ => Err(io::Error::other(FileError::Changed)),
+                };
+            }
+            let mut segment = vec![0; segment_len(size, index)];
+            plaintext
+                .read_exact(&mut segment)
+                .await
+                .map_err(|err| match err.kind() {
+                    io::ErrorKind::UnexpectedEof => io::Error::other(FileError::Changed),
+                    _ => err,
+                })?;
+            let sealed = cipher
+                .encrypt(&nonce(index, index + 1 == count), payload(&segment))
+                .map_err(|_| io::Error::other("cannot encrypt a file segment"))?;
+            Ok(Some((Bytes::from(sealed), (cipher, plaintext, index + 1))))
+        },
+    ))
 }
 
-impl Announced {
-    /// Checks the size limit and that the chunk count matches the size.
-    pub fn check(&self) -> Result<(), FileError> {
-        if self.size > MAX_FILE_SIZE {
-            return Err(FileError::TooLarge { size: self.size });
-        }
-        if u64::from(self.chunks) != chunk_count(self.size) {
-            return Err(FileError::Inconsistent {
-                size: self.size,
-                chunks: self.chunks,
-            });
-        }
-        Ok(())
+/// Decrypts the ciphertext of a `size`-byte file from `ciphertext` into `plaintext`. Fails
+/// without writing the offending segment if anything does not authenticate; the caller must
+/// discard what was written.
+pub async fn decrypt(
+    key: [u8; 32],
+    size: u64,
+    mut ciphertext: impl AsyncRead + Unpin,
+    mut plaintext: impl AsyncWrite + Unpin,
+) -> Result<(), FileError> {
+    let count = segments(size);
+    if count > u64::from(u32::MAX) {
+        return Err(FileError::TooLarge);
     }
-
-    /// The exact length of chunk `index`, or `None` if the file has no such chunk.
-    pub fn chunk_len(&self, index: u32) -> Option<usize> {
-        if index >= self.chunks {
-            return None;
-        }
-        let start = u64::from(index) * CHUNK_SIZE as u64;
-        let len = self.size.saturating_sub(start).min(CHUNK_SIZE as u64);
-        usize::try_from(len).ok()
+    let cipher = cipher(&key);
+    let mut sealed = Vec::with_capacity(SEGMENT + TAG);
+    for index in 0..count {
+        sealed.resize(segment_len(size, index) + TAG, 0);
+        ciphertext
+            .read_exact(&mut sealed)
+            .await
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::UnexpectedEof => FileError::Truncated,
+                _ => FileError::Io(err),
+            })?;
+        let segment = cipher
+            .decrypt(&nonce(index, index + 1 == count), payload(&sealed))
+            .map_err(|_| FileError::Corrupt)?;
+        plaintext.write_all(&segment).await?;
     }
-
-    /// Checks that chunk `index` exists and has exactly the length it must have.
-    pub fn check_chunk(&self, index: u32, len: usize) -> Result<(), FileError> {
-        let expected = self.chunk_len(index);
-        if expected == Some(len) {
-            Ok(())
-        } else {
-            Err(FileError::BadChunk {
-                index,
-                len,
-                expected,
-            })
-        }
+    if ciphertext.read(&mut [0; 1]).await? != 0 {
+        return Err(FileError::Corrupt);
     }
+    plaintext.flush().await?;
+    Ok(())
 }
 
-/// Checks a continuation chunk (sent as its own operation) before its file's start is known:
-/// index 0 travels inside the start, so continuations have an index of at least 1, below
-/// [`MAX_CHUNKS`], and are never empty or longer than [`CHUNK_SIZE`].
-pub fn check_continuation(index: u32, len: usize) -> Result<(), FileError> {
-    if (1..MAX_CHUNKS).contains(&index) && (1..=CHUNK_SIZE).contains(&len) {
-        Ok(())
-    } else {
-        Err(FileError::BadChunk {
-            index,
-            len,
-            expected: None,
-        })
-    }
+/// Plaintext length of segment `index` of a `size`-byte file.
+fn segment_len(size: u64, index: u64) -> usize {
+    let start = index * SEGMENT as u64;
+    size.saturating_sub(start).min(SEGMENT as u64) as usize
 }
 
-/// Concatenates chunks (ordered by index) and verifies them against the announcement.
-pub fn assemble(announced: &Announced, chunks: Vec<Vec<u8>>) -> Result<Vec<u8>, FileError> {
-    announced.check()?;
-    if chunks.len() != announced.chunks as usize {
-        return Err(FileError::ChunkCount {
-            expected: announced.chunks,
-            actual: chunks.len(),
-        });
-    }
-    let data = chunks.concat();
-    if data.len() as u64 != announced.size {
-        return Err(FileError::Size {
-            expected: announced.size,
-            actual: data.len() as u64,
-        });
-    }
-    if *blake3::hash(&data).as_bytes() != announced.blake3 {
-        return Err(FileError::Hash);
-    }
-    Ok(data)
+fn cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new(&Key::from(*key))
+}
+
+fn nonce(index: u64, last: bool) -> Nonce {
+    let mut nonce = [0; 12];
+    // `index` fits: callers check the segment count against u32::MAX.
+    nonce[7..11].copy_from_slice(&(index as u32).to_be_bytes());
+    nonce[11] = u8::from(last);
+    Nonce::from(nonce)
+}
+
+fn payload(msg: &[u8]) -> Payload<'_, '_> {
+    Payload { msg, aad: AAD }
 }
 
 /// Reduces a sender-supplied name to one safe path component.
 ///
 /// Senders are untrusted: strip directories, refuse `.`/`..`, and replace control characters,
-/// so `file save` without `--out` can never write outside the chosen directory.
+/// so `file save` into a directory can never write outside it.
 pub fn sanitize_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut clean: String = base
@@ -192,107 +178,119 @@ pub fn sanitize_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
+
     use super::*;
 
-    fn announce(data: &[u8]) -> Announced {
-        Announced {
-            size: data.len() as u64,
-            chunks: split(data).unwrap().len() as u32,
-            blake3: *blake3::hash(data).as_bytes(),
+    const KEY: [u8; 32] = [7; 32];
+
+    fn content(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    async fn seal(key: [u8; 32], data: &[u8]) -> Vec<u8> {
+        let stream = encrypt(key, data.len() as u64, io::Cursor::new(data.to_vec())).unwrap();
+        let parts: Vec<Bytes> = stream.try_collect().await.unwrap();
+        parts.concat()
+    }
+
+    async fn open(key: [u8; 32], size: u64, ciphertext: &[u8]) -> Result<Vec<u8>, FileError> {
+        let mut out = Vec::new();
+        decrypt(key, size, ciphertext, &mut out).await?;
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn round_trips_at_every_interesting_size() {
+        for len in [
+            0,
+            1,
+            SEGMENT - 1,
+            SEGMENT,
+            SEGMENT + 1,
+            3 * SEGMENT,
+            3 * SEGMENT + 17,
+        ] {
+            let data = content(len);
+            let sealed = seal(KEY, &data).await;
+            assert_eq!(sealed.len() as u64, ciphertext_len(len as u64), "len {len}");
+            assert_eq!(open(KEY, len as u64, &sealed).await.unwrap(), data);
         }
-    }
-
-    #[test]
-    fn split_and_assemble_round_trip() {
-        let data: Vec<u8> = (0..(CHUNK_SIZE * 2 + 17)).map(|i| i as u8).collect();
-        let chunks = split(&data).unwrap();
-        assert_eq!(chunks.len(), 3);
-        let owned = chunks.iter().map(|c| c.to_vec()).collect();
-        assert_eq!(assemble(&announce(&data), owned).unwrap(), data);
-    }
-
-    #[test]
-    fn empty_file_is_one_empty_chunk() {
-        let chunks = split(&[]).unwrap();
-        assert_eq!(chunks, vec![&[] as &[u8]]);
         assert_eq!(
-            assemble(&announce(&[]), vec![vec![]]).unwrap(),
-            Vec::<u8>::new()
+            ciphertext_len(0),
+            TAG as u64,
+            "an empty file is one empty segment"
         );
+        assert_eq!(ciphertext_len(SEGMENT as u64), (SEGMENT + TAG) as u64);
     }
 
-    #[test]
-    fn rejects_oversized_files() {
-        let data = vec![0u8; MAX_FILE_SIZE as usize + 1];
-        assert!(matches!(split(&data), Err(FileError::TooLarge { .. })));
-    }
-
-    #[test]
-    fn detects_missing_chunks_and_tampering() {
-        let data = vec![1u8; CHUNK_SIZE + 5];
-        let announced = announce(&data);
-        let chunks: Vec<Vec<u8>> = split(&data).unwrap().iter().map(|c| c.to_vec()).collect();
-
+    #[tokio::test]
+    async fn truncation_is_detected_also_at_a_segment_boundary() {
+        let data = content(3 * SEGMENT);
+        let sealed = seal(KEY, &data).await;
+        let two_segments = 2 * (SEGMENT + TAG);
         assert!(matches!(
-            assemble(&announced, chunks[..1].to_vec()),
-            Err(FileError::ChunkCount { .. })
+            open(KEY, data.len() as u64, &sealed[..two_segments]).await,
+            Err(FileError::Truncated)
         ));
-
-        let mut tampered = chunks.clone();
-        tampered[1][0] ^= 0xff;
-        assert_eq!(assemble(&announced, tampered), Err(FileError::Hash));
-
-        let mut short = chunks;
-        short[1].pop();
         assert!(matches!(
-            assemble(&announced, short),
-            Err(FileError::Size { .. })
+            open(KEY, data.len() as u64, &sealed[..sealed.len() - 1]).await,
+            Err(FileError::Truncated)
+        ));
+        // Claiming the file ends after two segments does not work either: the second segment
+        // was not sealed as the last one.
+        assert!(matches!(
+            open(KEY, 2 * SEGMENT as u64, &sealed[..two_segments]).await,
+            Err(FileError::Corrupt)
+        ));
+        // Nor does appending data.
+        let mut extended = sealed.clone();
+        extended.push(0);
+        assert!(matches!(
+            open(KEY, data.len() as u64, &extended).await,
+            Err(FileError::Corrupt)
         ));
     }
 
-    #[test]
-    fn announcements_must_be_consistent_and_within_limits() {
-        let data = vec![1u8; CHUNK_SIZE * 2 + 1];
-        assert_eq!(announce(&data).check(), Ok(()));
-        assert_eq!(announce(&[]).check(), Ok(()));
-        let lying = Announced {
-            chunks: 2,
-            ..announce(&data)
-        };
-        assert!(matches!(lying.check(), Err(FileError::Inconsistent { .. })));
-        let huge = Announced {
-            size: MAX_FILE_SIZE + 1,
-            chunks: MAX_CHUNKS + 1,
-            blake3: [0; 32],
-        };
-        assert!(matches!(huge.check(), Err(FileError::TooLarge { .. })));
-        assert_eq!(MAX_CHUNKS, 16);
+    #[tokio::test]
+    async fn tampering_and_reordering_are_detected() {
+        let data = content(2 * SEGMENT);
+        let sealed = seal(KEY, &data).await;
+        let mut flipped = sealed.clone();
+        flipped[SEGMENT + TAG + 5] ^= 1;
+        assert!(matches!(
+            open(KEY, data.len() as u64, &flipped).await,
+            Err(FileError::Corrupt)
+        ));
+        let (first, second) = sealed.split_at(SEGMENT + TAG);
+        let swapped = [second, first].concat();
+        assert!(matches!(
+            open(KEY, data.len() as u64, &swapped).await,
+            Err(FileError::Corrupt)
+        ));
     }
 
-    #[test]
-    fn chunks_must_have_the_exact_length_of_their_index() {
-        let announced = announce(&vec![1u8; CHUNK_SIZE * 2 + 1]);
-        assert_eq!(announced.check_chunk(0, CHUNK_SIZE), Ok(()));
-        assert_eq!(announced.check_chunk(2, 1), Ok(()));
-        assert!(
-            announced.check_chunk(2, 2).is_err(),
-            "longer than announced"
-        );
-        assert!(
-            announced.check_chunk(1, 1).is_err(),
-            "middle chunks are full"
-        );
-        assert!(
-            announced.check_chunk(3, 1).is_err(),
-            "beyond the last chunk"
-        );
-        assert_eq!(announce(&[]).check_chunk(0, 0), Ok(()));
+    #[tokio::test]
+    async fn the_wrong_key_opens_nothing() {
+        let sealed = seal(KEY, &content(10)).await;
+        assert!(matches!(
+            open([8; 32], 10, &sealed).await,
+            Err(FileError::Corrupt)
+        ));
+        let empty = seal(KEY, &[]).await;
+        assert!(matches!(
+            open([8; 32], 0, &empty).await,
+            Err(FileError::Corrupt)
+        ));
+    }
 
-        assert_eq!(check_continuation(1, CHUNK_SIZE), Ok(()));
-        assert!(check_continuation(0, 10).is_err(), "index 0 is the start");
-        assert!(check_continuation(MAX_CHUNKS, 10).is_err());
-        assert!(check_continuation(1, 0).is_err());
-        assert!(check_continuation(1, CHUNK_SIZE + 1).is_err());
+    #[tokio::test]
+    async fn a_file_that_changes_while_read_fails_the_stream() {
+        for (claimed, actual) in [(10, 5), (10, 11)] {
+            let stream = encrypt(KEY, claimed, io::Cursor::new(content(actual))).unwrap();
+            let result: io::Result<Vec<Bytes>> = stream.try_collect().await;
+            assert!(result.is_err(), "claimed {claimed}, actual {actual}");
+        }
     }
 
     #[test]
