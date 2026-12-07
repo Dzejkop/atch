@@ -20,7 +20,7 @@ use crate::ids::RoomId;
 use crate::model::{Event, MemberState, RoomRef, RoomState};
 use crate::node::{Ack, NodeError, NodeEvent};
 use crate::rpc::{ErrorKind, RpcError};
-use crate::store::{StoreError, now_ms};
+use crate::store::{RoomRow, StoreError, now_ms};
 use crate::wire::{Wire, WireError};
 
 /// How long the announcer waits for more membership changes before announcing.
@@ -211,28 +211,33 @@ impl Daemon {
     /// See [`Self::announcer`]. A room where publishing fails is tried again on the next
     /// wake-up.
     pub(super) async fn announce_rooms(&self) -> Result<(), EventError> {
-        let name = self.identity().name().to_owned();
         for row in self.store.room_rows().await? {
-            if row.state != RoomState::Joined || row.announced_name.as_deref() == Some(&name) {
-                continue;
+            if let Err(err) = self.announce_room(&row).await {
+                warn!(room = %row.id.short(), "cannot announce our name: {err}");
             }
-            let others = self
-                .store
-                .members(row.id, &[MemberState::Member])
-                .await?
-                .iter()
-                .any(|m| !m.me);
-            if others {
-                let body = crate::wire::encode(&Wire::Profile { name: name.clone() })?;
-                let bodies = vec![(crate::crypto::random_id()?, body)];
-                if let Err(err) = self.send_bodies(row.id, bodies, None).await {
-                    warn!(room = %row.id.short(), "cannot announce our name: {err}");
-                    continue;
-                }
-            }
-            self.store.set_member_name(row.id, self.me(), &name).await?;
-            self.store.set_announced_name(row.id, Some(&name)).await?;
         }
+        Ok(())
+    }
+
+    /// Announces our display name in one room, unless its current members have seen it.
+    pub(super) async fn announce_room(&self, row: &RoomRow) -> Result<(), EventError> {
+        let name = self.identity().name().to_owned();
+        if row.state != RoomState::Joined || row.announced_name.as_deref() == Some(&name) {
+            return Ok(());
+        }
+        let others = self
+            .store
+            .members(row.id, &[MemberState::Member])
+            .await?
+            .iter()
+            .any(|m| !m.me);
+        if others {
+            let body = crate::wire::encode(&Wire::Profile { name: name.clone() })?;
+            let bodies = vec![(crate::crypto::random_id()?, body)];
+            self.send_bodies(row.id, bodies, None).await?;
+        }
+        self.store.set_member_name(row.id, self.me(), &name).await?;
+        self.store.set_announced_name(row.id, Some(&name)).await?;
         Ok(())
     }
 

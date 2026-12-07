@@ -104,7 +104,7 @@ impl Daemon {
                 status: FileStatus::Ready,
             }),
         };
-        self.send_bodies(room, vec![(envelope, wire::encode(&offer)?)], Some(new))
+        self.send_message(room, envelope, wire::encode(&offer)?, new)
             .await?
             .ok_or_else(|| internal("sent message vanished"))
     }

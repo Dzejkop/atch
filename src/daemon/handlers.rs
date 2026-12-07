@@ -331,7 +331,7 @@ impl Daemon {
                     file: None,
                 };
                 let body = wire::encode(&Wire::Text { body })?;
-                self.send_bodies(row.id, vec![(envelope, body)], Some(new))
+                self.send_message(row.id, envelope, body, new)
                     .await?
                     .ok_or_else(|| internal("sent message vanished"))?
             }

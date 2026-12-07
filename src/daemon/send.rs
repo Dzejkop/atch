@@ -55,6 +55,23 @@ impl Daemon {
         Ok(message)
     }
 
+    /// Sends one message of ours (`record`) as a single envelope. Our display name goes out
+    /// first if the room's members have not seen it (the debounced announcer may not have run
+    /// yet), so a member added a moment ago never gets a message from a nameless author.
+    pub(super) async fn send_message(
+        &self,
+        room: RoomId,
+        envelope_id: [u8; 32],
+        body: Vec<u8>,
+        record: NewMessage,
+    ) -> Result<Option<Message>, EventError> {
+        if let Some(row) = self.store.room(room).await? {
+            self.announce_room(&row).await?;
+        }
+        self.send_bodies(room, vec![(envelope_id, body)], Some(record))
+            .await
+    }
+
     /// Publishes what a previous run sealed but perhaps never published, sealing it again.
     pub(super) async fn flush_outbox(&self) -> Result<(), EventError> {
         for outgoing in self.store.outgoing().await? {
