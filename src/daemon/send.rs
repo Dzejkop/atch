@@ -1,15 +1,22 @@
 //! Sealing and publishing our own messages and membership operations.
 //!
-//! Sealing advances the Olm sessions with every recipient, so those sessions are stored before
-//! anything is published: a crash must never lead to a message key being used twice. One
-//! transaction stores the advanced sessions, the sealed message's plaintext in the outbox and
-//! our own copy of the message; then the envelope is published and leaves the outbox. Whatever
-//! a crash leaves in the outbox is sealed again (with fresh keys) and published on start under
-//! the same envelope id, so receivers that got it the first time see a duplicate and drop it.
+//! Sending a message queues it in the outbox, in one transaction with our own copy of it, for
+//! the room's members in our view at that moment (each at its membership generation). The
+//! room's queue is then published oldest first: each message is sealed (advancing the Olm
+//! sessions, which are stored before anything is published, so a crash never leads to a message
+//! key being used twice), published, and leaves the queue. A message that was sealed but perhaps
+//! not published (the publish failed, or we crashed) is sealed again, with fresh keys, under the
+//! same envelope id, so receivers that got it the first time see a duplicate and drop it. Each
+//! seal is for the message's own recipients that are still members in the same generation: a
+//! member added (or readmitted) after the message was sent never gets it, one that left or was
+//! removed since does not either.
 //!
-//! Recipients are the room's members in our current view. The Olm lock is held from sealing
-//! until publishing, so envelopes enter our log in the order their keys were used.
+//! A room's queue is published in order and stops at the first failure, so a newer message
+//! never overtakes an older one; a failure is retried with backoff by [`Daemon::outbox_retrier`]
+//! (and on start), each room on its own. The Olm lock is held from sealing until publishing, so
+//! envelopes enter our log in the order their keys were used.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::warn;
@@ -18,39 +25,59 @@ use super::Daemon;
 use super::events::EventError;
 use crate::crypto::{Account, Recipient};
 use crate::ids::RoomId;
-use crate::model::{Message, RoomState};
-use crate::store::{NewMessage, Tx};
+use crate::model::Message;
+use crate::store::{NewMessage, Outgoing, Tx};
 use crate::wire::{Envelope, RoomOp};
 
 /// How long a handler waits for the event loop to apply its own membership operation.
 const OWN_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Waits before retrying to publish the outbox after a failure; the last one repeats until
+/// it is empty.
+const OUTBOX_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
 impl Daemon {
-    /// Seals each `(envelope id, CBOR body)` as one envelope for the room's current members,
-    /// stores them in the outbox (with `record`, our own copy of the message, in the same
-    /// transaction) and publishes them in order. Returns the stored `record`.
+    /// Queues each `(envelope id, CBOR body)` for the room's current members (with `record`,
+    /// our own copy of the message, in the same transaction) and publishes the room's queue.
+    /// Returns the stored `record`. A failure to publish is not an error: the message is
+    /// queued and published by the retry loop.
     pub(super) async fn send_bodies(
         &self,
         room: RoomId,
         bodies: Vec<([u8; 32], Vec<u8>)>,
         record: Option<NewMessage>,
     ) -> Result<Option<Message>, EventError> {
-        let olm = self.olm.lock().await;
+        let me = self.me();
         let mut tx = self.store.begin().await?;
-        let mut sealed = Vec::with_capacity(bodies.len());
+        let roster = tx
+            .roster(room)
+            .await?
+            .filter(|roster| roster.is_member(me))
+            .ok_or_else(|| {
+                EventError::NotPermitted(format!("not a member of room {}", room.short()))
+            })?;
+        let recipients: Vec<_> = roster
+            .members()
+            .filter(|(member, _)| *member != me)
+            .map(|(member, entry)| (member, entry.generation))
+            .collect();
         for (id, body) in &bodies {
-            let envelope = self.seal(&olm, &mut tx, room, *id, body).await?;
-            let seq = tx.queue_outgoing(room, *id, body).await?;
-            sealed.push((seq, envelope));
+            tx.queue_outgoing(room, *id, body, &recipients).await?;
         }
         let message = match &record {
             Some(new) => tx.insert_message(new).await?,
             None => None,
         };
         tx.commit().await?;
-        for (seq, envelope) in sealed {
-            self.node.publish(room, RoomOp::Message(envelope)).await?;
-            self.store.sent(seq).await?;
+        if let Err(err) = self.flush_room(room).await {
+            warn!(room = %room.short(), "cannot publish yet, retrying later: {err}");
+            self.outbox_retry.notify_one();
         }
         Ok(message)
     }
@@ -72,46 +99,68 @@ impl Daemon {
             .await
     }
 
-    /// Publishes what a previous run sealed but perhaps never published, sealing it again.
-    pub(super) async fn flush_outbox(&self) -> Result<(), EventError> {
-        for outgoing in self.store.outgoing().await? {
-            let joined = self
-                .store
-                .room(outgoing.room)
-                .await?
-                .is_some_and(|row| row.state == RoomState::Joined);
-            let olm = self.olm.lock().await;
+    /// Seals and publishes `room`'s queued messages, oldest first, stopping at the first that
+    /// fails (later ones must not overtake it). One that can no longer be sent (we are not a
+    /// member) is dropped.
+    pub(super) async fn flush_room(&self, room: RoomId) -> Result<(), EventError> {
+        let olm = self.olm.lock().await;
+        loop {
             let mut tx = self.store.begin().await?;
-            let sealed = match joined {
-                true => {
-                    self.seal(
-                        &olm,
-                        &mut tx,
-                        outgoing.room,
-                        outgoing.envelope_id,
-                        &outgoing.body,
-                    )
-                    .await
-                }
-                false => Err(EventError::NotPermitted("not in the room".into())),
+            let Some(outgoing) = tx.next_outgoing(room).await? else {
+                return Ok(());
             };
-            let envelope = match sealed {
+            let envelope = match self.seal(&olm, &mut tx, room, &outgoing).await {
                 Ok(envelope) => envelope,
                 Err(EventError::NotPermitted(reason)) => {
-                    drop(tx);
-                    warn!(room = %outgoing.room.short(), "dropping a queued message: {reason}");
-                    self.store.sent(outgoing.seq).await?;
+                    warn!(room = %room.short(), "dropping a queued message: {reason}");
+                    tx.unqueue(outgoing.seq).await?;
+                    tx.commit().await?;
                     continue;
                 }
                 Err(err) => return Err(err),
             };
             tx.commit().await?;
-            self.node
-                .publish(outgoing.room, RoomOp::Message(envelope))
-                .await?;
+            self.node.publish(room, RoomOp::Message(envelope)).await?;
             self.store.sent(outgoing.seq).await?;
         }
-        Ok(())
+    }
+
+    /// Publishes every room's queue (see [`Self::flush_room`]); a room that fails does not
+    /// hold up the others. Returns whether all of them are empty now.
+    pub(super) async fn flush_outbox(&self) -> bool {
+        let rooms = match self.store.outbox_rooms().await {
+            Ok(rooms) => rooms,
+            Err(err) => {
+                warn!("cannot list queued messages: {err}");
+                return false;
+            }
+        };
+        let mut flushed = true;
+        for room in rooms {
+            if let Err(err) = self.flush_room(room).await {
+                warn!(room = %room.short(), "cannot publish queued messages: {err}");
+                flushed = false;
+            }
+        }
+        flushed
+    }
+
+    /// Once woken (a publish failed), publishes the outbox again after
+    /// [`OUTBOX_RETRY_DELAYS`] until it is empty.
+    pub(super) async fn outbox_retrier(self: Arc<Self>) {
+        loop {
+            self.outbox_retry.notified().await;
+            let last = OUTBOX_RETRY_DELAYS[OUTBOX_RETRY_DELAYS.len() - 1];
+            for delay in OUTBOX_RETRY_DELAYS
+                .into_iter()
+                .chain(std::iter::repeat(last))
+            {
+                tokio::time::sleep(delay).await;
+                if self.flush_outbox().await {
+                    break;
+                }
+            }
+        }
     }
 
     /// Publishes a membership operation. If `wait`, returns only once the event loop applied
@@ -143,37 +192,43 @@ impl Daemon {
             .map_err(|_| EventError::Stalled)?
     }
 
-    /// Seals one body for the room's current members (other than us), advancing and storing
-    /// the sessions with each inside `tx`.
+    /// Seals a queued message for those of its recipients that are still members in the same
+    /// generation, advancing and storing the sessions with each inside `tx`.
     async fn seal(
         &self,
         olm: &Account,
         tx: &mut Tx,
         room: RoomId,
-        id: [u8; 32],
-        body: &[u8],
+        outgoing: &Outgoing,
     ) -> Result<Envelope, EventError> {
         let me = self.me();
-        let roster = tx
-            .roster(room)
-            .await?
-            .filter(|roster| roster.is_member(me))
-            .ok_or_else(|| {
-                EventError::NotPermitted(format!("not a member of room {}", room.short()))
-            })?;
-        let mut recipients = Vec::with_capacity(roster.members.len());
-        for (member, keys) in roster.members {
-            if member == me {
+        let not_member =
+            || EventError::NotPermitted(format!("not a member of room {}", room.short()));
+        let roster = tx.roster(room).await?.ok_or_else(not_member)?;
+        let generation = roster.current(me).ok_or_else(not_member)?.generation;
+        let mut recipients = Vec::with_capacity(outgoing.recipients.len());
+        for (member, sent_for) in &outgoing.recipients {
+            let Some(entry) = roster.current(*member) else {
+                continue;
+            };
+            if entry.generation != *sent_for {
                 continue;
             }
-            let sessions = olm.load_sessions(&tx.sessions(room, member).await?)?;
+            let sessions = olm.load_sessions(&tx.sessions(room, *member).await?)?;
             recipients.push(Recipient {
-                member,
-                keys,
+                member: *member,
+                keys: entry.keys,
                 sessions,
             });
         }
-        let (envelope, skipped) = olm.seal(room, me, id, Some(body), &mut recipients)?;
+        let (envelope, skipped) = olm.seal(
+            room,
+            me,
+            generation,
+            outgoing.envelope_id,
+            Some(&outgoing.body),
+            &mut recipients,
+        )?;
         for member in skipped {
             warn!(room = %room.short(), member = %member.short(),
                 "not encrypting to a member whose keys are unusable");

@@ -1,4 +1,10 @@
 //! Sealing and opening [`Envelope`]s.
+//!
+//! What each recipient's Olm message carries is not just the content key but the key bound to
+//! the envelope it opens: content key ‖ room id ‖ envelope id ‖ body-or-nudge. Opening checks all
+//! of it, so an Olm message copied into another room's or another envelope's recipient list (or
+//! a nudge turned into a message, or back) is [`Opened::Tampered`], also for a body-less nudge,
+//! which has no body whose associated data would catch it.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -12,6 +18,9 @@ use crate::wire::{Envelope, MemberKeys, Sealed, Wrapped};
 
 /// Domain separation prefix of the body's associated data.
 const AAD_CONTEXT: &[u8] = b"atch 2026-12 envelope v1";
+
+/// Length of a wrap's plaintext: content key, room id, envelope id, body-or-nudge flag.
+const WRAP_LEN: usize = 32 + 32 + 32 + 1;
 
 /// One member an envelope is sealed for, with our sessions with it in this room.
 pub struct Recipient {
@@ -32,19 +41,22 @@ pub enum Opened {
     /// Our sessions with the author cannot decrypt the key meant for us: they are out of step
     /// (wedged) or the author misbehaves.
     Undecryptable(String),
-    /// The key decrypted, but the body does not authenticate under it (wrong room, author or
-    /// id, or tampered ciphertext).
+    /// The key decrypted, but it was wrapped for another envelope (room, id, or body vs nudge),
+    /// or the body does not authenticate under it (wrong room, author or id, or tampered
+    /// ciphertext). The caller must not keep the session state opening it changed.
     Tampered,
 }
 
 impl Account {
-    /// Seals `body` (or a nudge, if `None`) as envelope `id` from `author` in `room` for every
-    /// recipient, advancing (or starting) the session with each. Returns the envelope and the
-    /// recipients that had to be skipped because their published keys are unusable.
+    /// Seals `body` (or a nudge, if `None`) as envelope `id` from `author` (in its membership
+    /// `generation`) in `room` for every recipient, advancing (or starting) the session with
+    /// each. Returns the envelope and the recipients that had to be skipped because their
+    /// published keys are unusable.
     pub fn seal(
         &self,
         room: RoomId,
         author: MemberId,
+        generation: u64,
         id: [u8; 32],
         body: Option<&[u8]>,
         recipients: &mut [Recipient],
@@ -70,6 +82,7 @@ impl Account {
             None => None,
         };
 
+        let wrap = wrap(&content_key, room, &id, body.is_some());
         let mut wrapped = Vec::with_capacity(recipients.len());
         let mut skipped = Vec::new();
         for recipient in recipients.iter_mut() {
@@ -86,7 +99,7 @@ impl Account {
                 continue;
             };
             let message = session
-                .encrypt(content_key)
+                .encrypt(&wrap)
                 .map_err(|err| CryptoError::Encrypt(err.to_string()))?;
             let (kind, ciphertext) = message.to_parts();
             wrapped.push(Wrapped {
@@ -97,6 +110,7 @@ impl Account {
         }
         let envelope = Envelope {
             id: ByteArray::new(id),
+            generation,
             body,
             recipients: wrapped,
         };
@@ -126,11 +140,12 @@ impl Account {
             Ok(message) => message,
             Err(err) => return Opened::Undecryptable(format!("malformed Olm message: {err}")),
         };
-        let key = match self.decrypt_key(author, author_keys, &message, sessions) {
-            Ok(key) => key,
+        let wrap = match self.decrypt_key(author, author_keys, &message, sessions) {
+            Ok(wrap) => wrap,
             Err(reason) => return Opened::Undecryptable(reason),
         };
-        let Ok(key) = <[u8; 32]>::try_from(key) else {
+        let id = envelope.id.into_array();
+        let Some(key) = unwrap(&wrap, room, &id, envelope.body.is_some()) else {
             return Opened::Tampered;
         };
         let Some(sealed) = &envelope.body else {
@@ -141,7 +156,7 @@ impl Account {
                 &XNonce::from(sealed.nonce.into_array()),
                 Payload {
                     msg: &sealed.ciphertext,
-                    aad: &aad(room, author, &envelope.id.into_array()),
+                    aad: &aad(room, author, &id),
                 },
             )
             .map_or(Opened::Tampered, Opened::Body)
@@ -183,6 +198,30 @@ impl Account {
 
 fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new(&Key::from(*key))
+}
+
+/// The plaintext of each recipient's Olm message: the content key bound to its envelope.
+fn wrap(key: &[u8; 32], room: RoomId, id: &[u8; 32], has_body: bool) -> Vec<u8> {
+    [
+        key.as_slice(),
+        room.as_bytes(),
+        id.as_slice(),
+        &[u8::from(has_body)],
+    ]
+    .concat()
+}
+
+/// The content key in `wrap`, if it was wrapped for this envelope.
+fn unwrap(wrap: &[u8], room: RoomId, id: &[u8; 32], has_body: bool) -> Option<[u8; 32]> {
+    if wrap.len() != WRAP_LEN {
+        return None;
+    }
+    let (key, context) = wrap.split_at(32);
+    let expected = &self::wrap(&[0; 32], room, id, has_body)[32..];
+    if context != expected {
+        return None;
+    }
+    key.try_into().ok()
 }
 
 fn aad(room: RoomId, author: MemberId, id: &[u8; 32]) -> Vec<u8> {

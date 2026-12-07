@@ -1,7 +1,7 @@
 //! atch's own SQLite database (`atch.db`): rooms, members, decrypted messages, offered files and
 //! local-only state (invites, read flags, file fetch status), plus the encryption state that
 //! goes with them:
-//! Olm sessions, which operations have been processed, messages parked until their author's
+//! Olm sessions, which operations have been processed, operations parked until their author's
 //! membership is known, and our own messages not yet published.
 //!
 //! p2panda keeps the room logs (operations) in a separate database. Because decrypting with
@@ -85,13 +85,15 @@ CREATE TABLE IF NOT EXISTS rooms (
 
 -- Everyone we know of per room: members (with the keys the owner's `Add` carried), people
 -- who knocked (with the keys from their knock) and former members. Keys are stored only after
--- their member's signature (`key_signature`) verified. `left_at` is the leaver's own clock,
--- compared with the clock of its later knocks.
+-- their member's signature (`key_signature`) verified. `generation` is that of the latest
+-- `Create`/`Add` of the member (NULL: never added, see `membership`). `left_at` is the leaver's
+-- own clock, compared with the clock of its later knocks.
 CREATE TABLE IF NOT EXISTS members (
     room_id       TEXT NOT NULL,
     member_id     TEXT NOT NULL,
     state         TEXT NOT NULL,
     access        TEXT,
+    generation    INTEGER,
     name          TEXT,
     identity_key  BLOB,
     fallback_key  BLOB,
@@ -137,12 +139,14 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 
 -- Knocks received on our invites, one per (invite, member); `knocked_at` is the knocker's clock
--- of its latest knock, `admitted_at` is set once the knock's author was added to the room,
--- which is what counts as a use of the invite.
+-- of its latest knock. `reserved_at` is set when we decide to add the knock's author on this
+-- invite, before publishing the `Add`, and is what counts as a use of the invite;
+-- `admitted_at` once an `Add` of the member was applied (it settles all its knocks).
 CREATE TABLE IF NOT EXISTS knocks (
     invite_id   TEXT NOT NULL,
     member_id   TEXT NOT NULL,
     knocked_at  INTEGER NOT NULL,
+    reserved_at INTEGER,
     admitted_at INTEGER,
     PRIMARY KEY (invite_id, member_id)
 );
@@ -164,24 +168,27 @@ CREATE TABLE IF NOT EXISTS sessions (
     PRIMARY KEY (room_id, peer)
 );
 
--- Encrypted messages from authors whose `Add` we have not seen yet (CBOR envelopes), in
--- arrival order.
+-- Operations (CBOR `RoomOp`s: messages and `Leave`s) of authors whose `Add` of the generation
+-- they were sent in we have not seen yet, and whatever followed them in their author's log, in
+-- arrival order. `leave` marks a `Leave`, which the bounds never drop.
 CREATE TABLE IF NOT EXISTS parked (
-    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-    room_id  TEXT NOT NULL,
-    author   TEXT NOT NULL,
-    sent_at  INTEGER NOT NULL,
-    envelope BLOB NOT NULL
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL,
+    author  TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    op      BLOB NOT NULL,
+    leave   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS parked_author ON parked (room_id, author, seq);
 
--- Our own messages (CBOR `Wire` bodies) between sealing and publishing; re-sealed and
--- published on start.
+-- Our own messages (CBOR `Wire` bodies) between sending and publishing, with the members
+-- they are for (JSON `[[member, generation], …]`); sealed (again) when published.
 CREATE TABLE IF NOT EXISTS outbox (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id     TEXT NOT NULL,
     envelope_id TEXT NOT NULL,
-    body        BLOB NOT NULL
+    body        BLOB NOT NULL,
+    recipients  TEXT NOT NULL
 );
 "#;
 

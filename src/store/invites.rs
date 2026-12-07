@@ -3,25 +3,30 @@
 //!
 //! An invite admits the *authors of knocks* on its topic (see [`crate::invite`]), at most
 //! `uses` of them, until it expires. Knocks are recorded per (invite, member), so a knock that
-//! p2panda delivers again (replay, restart, a re-sent knock) never counts twice; a use counts
-//! only once the member was actually added ([`Store::record_admission`]). A member that left
-//! and knocks again (later, by its own clock, than it left) on the invite that admitted it is
-//! re-admitted without spending another use.
+//! p2panda delivers again (replay, restart, a re-sent knock) never counts twice. A use is
+//! reserved for a (invite, member) ([`Store::reserve`]) before the owner publishes the `Add`, so
+//! a crash in between cannot hand it out twice, and the knock is settled ([`Tx::settle_knocks`])
+//! when an `Add` of the member is applied; until then the reservation is retried without
+//! spending another use. A member that left and knocks again (later, by its own clock, than it
+//! left) on the invite that admitted it is re-admitted without spending another use.
+//!
+//! The knocks not settled by an `Add` (and those of members that left and knocked again since)
+//! are the room's join requests ([`Store::waiting_knocks`]), whatever the knocker's state.
 
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
-use super::{Store, StoreError, now_ms, parse};
+use super::{Store, StoreError, Tx, now_ms, parse};
 use crate::ids::{InviteId, MemberId, RoomId};
 
-/// One invite and how many members it admitted so far.
+/// One invite and how many of its uses are spent (reserved for a member).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviteRow {
     pub id: InviteId,
     pub room: RoomId,
     pub expires_at_ms: u64,
     pub uses: u32,
-    pub admitted: u32,
+    pub reserved: u32,
 }
 
 /// A knock that may lead to an admission; see [`Store::waiting_knocks`].
@@ -30,25 +35,19 @@ pub struct WaitingKnock {
     /// The invite knocked on.
     pub invite: InviteRow,
     pub member: MemberId,
-    /// The member was admitted on this invite before and left since: coming back does not
-    /// spend another use.
-    pub readmission: bool,
+    /// A use of this invite is reserved for the member already: adding it (again) does not
+    /// spend another. Either its `Add` has not been applied yet, or it was admitted on this
+    /// invite before and left since.
+    pub reserved: bool,
 }
 
-impl InviteRow {
-    /// Whether the invite may still admit someone at `now_ms`.
-    pub fn is_live(&self, now_ms: u64) -> bool {
-        now_ms < self.expires_at_ms && self.admitted < self.uses
-    }
-}
-
-/// Invites with their admission counts; `$tail` adds WHERE clauses.
+/// Invites with their spent uses; `$tail` adds WHERE clauses.
 macro_rules! select_invites {
     ($tail:literal) => {
         concat!(
             "SELECT i.id, i.room_id, i.expires_at, i.uses,
                 (SELECT COUNT(*) FROM knocks k
-                   WHERE k.invite_id = i.id AND k.admitted_at IS NOT NULL) AS admitted
+                   WHERE k.invite_id = i.id AND k.reserved_at IS NOT NULL) AS reserved
              FROM invites i ",
             $tail
         )
@@ -116,22 +115,23 @@ impl Store {
         Ok(())
     }
 
-    /// Knocks on `room`'s invites that have not led to an admission yet, or whose author left
-    /// since and knocked again afterwards (optionally only `member`'s), oldest first.
+    /// Join requests: knocks on `room`'s invites not settled by an `Add` of their member yet,
+    /// or whose member left since and knocked again afterwards (optionally only `member`'s),
+    /// those with a reserved use first, then oldest first.
     pub async fn waiting_knocks(
         &self,
         room: RoomId,
         member: Option<MemberId>,
     ) -> Result<Vec<WaitingKnock>, StoreError> {
         let rows = sqlx::query(
-            "SELECT k.invite_id, k.member_id, k.admitted_at IS NOT NULL AS readmission
+            "SELECT k.invite_id, k.member_id, k.reserved_at IS NOT NULL AS reserved
              FROM knocks k
              JOIN invites i ON i.id = k.invite_id
              LEFT JOIN members m ON m.room_id = i.room_id AND m.member_id = k.member_id
              WHERE i.room_id = ?1
                AND (k.admitted_at IS NULL OR (m.state = 'left' AND k.knocked_at > m.left_at))
                AND (?2 IS NULL OR k.member_id = ?2)
-             ORDER BY k.knocked_at",
+             ORDER BY k.reserved_at IS NULL, k.knocked_at",
         )
         .bind(room.to_hex())
         .bind(member.map(|m| m.to_hex()))
@@ -141,30 +141,32 @@ impl Store {
         for row in rows {
             let invite: InviteId = parse("knocks.invite_id", row.try_get("invite_id")?)?;
             let member: MemberId = parse("knocks.member_id", row.try_get("member_id")?)?;
-            let readmission: bool = row.try_get("readmission")?;
+            let reserved: bool = row.try_get("reserved")?;
             if let Some(invite) = self.invite(invite).await? {
                 knocks.push(WaitingKnock {
                     invite,
                     member,
-                    readmission,
+                    reserved,
                 });
             }
         }
         Ok(knocks)
     }
 
-    /// Counts `member`'s admission against `invite`. Returns whether this was new (a second
-    /// call for the same pair changes nothing).
-    pub async fn record_admission(
+    /// Spends a use of `invite` on `member`'s knock, if the invite is unexpired at `now_ms` and
+    /// has a use left. Returns whether it did (a second call for the same pair does nothing).
+    pub async fn reserve(
         &self,
         invite: InviteId,
         member: MemberId,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "INSERT INTO knocks (invite_id, member_id, knocked_at, admitted_at) VALUES (?1, ?2, ?3, ?3)
-             ON CONFLICT (invite_id, member_id) DO UPDATE SET admitted_at = excluded.admitted_at
-             WHERE admitted_at IS NULL",
+            "UPDATE knocks SET reserved_at = ?3
+             WHERE invite_id = ?1 AND member_id = ?2 AND reserved_at IS NULL
+               AND (SELECT expires_at FROM invites WHERE id = ?1) > ?3
+               AND (SELECT COUNT(*) FROM knocks WHERE invite_id = ?1 AND reserved_at IS NOT NULL)
+                   < (SELECT uses FROM invites WHERE id = ?1)",
         )
         .bind(invite.to_hex())
         .bind(member.to_hex())
@@ -175,13 +177,34 @@ impl Store {
     }
 }
 
+impl Tx {
+    /// An `Add` of `member` to `room` was applied: its knocks on the room's invites are no
+    /// longer join requests (idempotent).
+    pub async fn settle_knocks(
+        &mut self,
+        room: RoomId,
+        member: MemberId,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE knocks SET admitted_at = COALESCE(admitted_at, ?1)
+             WHERE member_id = ?2 AND invite_id IN (SELECT id FROM invites WHERE room_id = ?3)",
+        )
+        .bind(now_ms() as i64)
+        .bind(member.to_hex())
+        .bind(room.to_hex())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+}
+
 fn invite_row(row: SqliteRow) -> Result<InviteRow, StoreError> {
     Ok(InviteRow {
         id: parse("invites.id", row.try_get("id")?)?,
         room: parse("invites.room_id", row.try_get("room_id")?)?,
         expires_at_ms: row.try_get::<i64, _>("expires_at")? as u64,
         uses: row.try_get::<i64, _>("uses")? as u32,
-        admitted: row.try_get::<i64, _>("admitted")? as u32,
+        reserved: row.try_get::<i64, _>("reserved")? as u32,
     })
 }
 
@@ -191,6 +214,10 @@ mod tests {
     use super::*;
     use crate::membership::Change;
     use crate::wire::MemberKeys;
+
+    async fn settle(store: &Store, room: RoomId, member: MemberId) {
+        with_tx(store, async |tx| tx.settle_knocks(room, member).await).await;
+    }
 
     #[tokio::test]
     async fn invites_expire_and_run_out() {
@@ -206,20 +233,24 @@ mod tests {
             "expired"
         );
 
-        assert!(store.record_admission(invite, bob, 200).await.unwrap());
+        store.record_knock(invite, bob, 150).await.unwrap();
+        assert!(!store.reserve(invite, bob, 1_000).await.unwrap(), "expired");
+        assert!(store.reserve(invite, bob, 200).await.unwrap());
         let row = store.unexpired_invites(300).await.unwrap().remove(0);
-        assert!(!row.is_live(300), "used up");
-        let row = store.invite(invite).await.unwrap().unwrap();
-        assert_eq!((row.uses, row.admitted), (1, 1));
-        assert!(!row.is_live(300));
+        assert_eq!((row.uses, row.reserved), (1, 1), "used up");
 
-        // Knocks are still recorded on a used-up invite, but nothing admits them.
+        // Knocks are still recorded on a used-up invite, but no use is left for them.
         store.record_knock(invite, carol, 400).await.unwrap();
-        assert_eq!(store.waiting_knocks(room, None).await.unwrap().len(), 1);
+        assert!(!store.reserve(invite, carol, 400).await.unwrap());
+        let waiting = store.waiting_knocks(room, None).await.unwrap();
+        let waiting: Vec<_> = waiting.iter().map(|k| (k.member, k.reserved)).collect();
+        assert_eq!(waiting, [(bob, true), (carol, false)], "reserved first");
     }
 
+    /// A reserved use stays spent until the `Add` settles it, also across a crash in between
+    /// (it is in the database before the `Add` is published), and is never spent twice.
     #[tokio::test]
-    async fn replayed_knocks_and_admissions_count_once() {
+    async fn replayed_knocks_and_reservations_count_once() {
         let (_dir, store) = store().await;
         let room = room(&store, 1, "r").await;
         let invite = InviteId::from_bytes([1; 32]);
@@ -231,16 +262,19 @@ mod tests {
         let waiting = store.waiting_knocks(room, Some(bob)).await.unwrap();
         assert_eq!(waiting.len(), 1, "one knock per (invite, member)");
         assert_eq!(waiting[0].invite.id, invite);
-        assert!(!waiting[0].readmission);
+        assert!(!waiting[0].reserved);
 
-        assert!(store.record_admission(invite, bob, 300).await.unwrap());
-        assert!(!store.record_admission(invite, bob, 400).await.unwrap());
+        assert!(store.reserve(invite, bob, 300).await.unwrap());
+        assert!(!store.reserve(invite, bob, 400).await.unwrap());
+        // Not settled yet: still waiting, with its use reserved.
+        let waiting = store.waiting_knocks(room, Some(bob)).await.unwrap();
+        assert!(waiting[0].reserved);
+        settle(&store, room, bob).await;
         store.record_knock(invite, bob, 500).await.unwrap();
         assert!(store.waiting_knocks(room, None).await.unwrap().is_empty());
 
         let row = store.invite(invite).await.unwrap().unwrap();
-        assert_eq!(row.admitted, 1);
-        assert!(row.is_live(600), "one use left");
+        assert_eq!((row.uses, row.reserved), (2, 1), "one use left");
     }
 
     #[tokio::test]
@@ -261,6 +295,8 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.waiting_knocks(r2, Some(bob)).await.unwrap().len(), 1);
+        settle(&store, r1, bob).await;
+        assert_eq!(store.waiting_knocks(r2, Some(bob)).await.unwrap().len(), 1);
     }
 
     /// A member that left waits again once it knocks after leaving, as a re-admission.
@@ -279,12 +315,17 @@ mod tests {
         store.insert_invite(invite, room, 10_000, 1).await.unwrap();
         store.record_knock(invite, bob, 100).await.unwrap();
         store.note_knocker(room, bob, keys).await.unwrap();
-        let added = Change::Added { member: bob, keys };
+        assert!(store.reserve(invite, bob, 150).await.unwrap());
+        let added = Change::Added {
+            member: bob,
+            generation: 0,
+            keys,
+        };
         with_tx(&store, async |tx| {
-            tx.apply_change(room, store.me(), &added, 200).await
+            tx.apply_change(room, store.me(), &added, 200).await?;
+            tx.settle_knocks(room, bob).await
         })
         .await;
-        assert!(store.record_admission(invite, bob, 200).await.unwrap());
         assert!(store.waiting_knocks(room, None).await.unwrap().is_empty());
 
         let left = Change::Left { member: bob };
@@ -298,7 +339,7 @@ mod tests {
         store.record_knock(invite, bob, 400).await.unwrap();
         let waiting = store.waiting_knocks(room, Some(bob)).await.unwrap();
         assert_eq!(waiting.len(), 1);
-        assert!(waiting[0].readmission);
-        assert!(!waiting[0].invite.is_live(500), "the only use is spent");
+        assert!(waiting[0].reserved);
+        assert_eq!(waiting[0].invite.reserved, 1, "the only use is spent");
     }
 }

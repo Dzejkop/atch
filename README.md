@@ -54,9 +54,10 @@ pre-1.0; atch's own composition of them is **unaudited**.
  atch tui (both use atch::rpc::Client)           │
                                                  ├─ daemon/      wires the layers together;
                                                  │               every effect + its sessions +
-                                                 │               "processed" in one transaction
+                                                 │               room state + "processed" in
+                                                 │               one transaction
                                                  ├─ membership   pure fold over Create/Add/
-                                                 │               Remove/Leave
+                                                 │               Remove/Leave, per generation
                                                  ├─ crypto/      the only code that touches
                                                  │               vodozemac: Olm sessions,
                                                  │               envelopes (pure, no I/O)
@@ -88,12 +89,27 @@ pre-1.0; atch's own composition of them is **unaudited**.
   delivered per author in log order, at least once. The topic is derived from the room id.
   The room id is `BLAKE3-derive_key(owner ‖ nonce)`: a commitment to the room's single
   **owner** (its creator). Every operation carries one `wire::RoomOp`:
-  - `Create { keys }`, `Add { member, keys }`, `Remove { member }`: valid only from the owner;
-  - `Leave`: valid from any member, for itself;
+  - `Create { keys }`, `Add { member, keys, generation }`, `Remove { member }`: valid only from
+    the owner;
+  - `Leave { generation }`: valid from any member, for itself;
   - `Message(Envelope)`: an encrypted message (see below).
 
   `membership::Roster::apply` folds these; anything else (an `Add` from a non-owner, a second
   `Create`, an owner acting after leaving) is ignored. Membership is plaintext.
+- **Generations.** A member that left (or was removed) can be added again, and its own log
+  syncs independently of the owner's, so its `Leave` may arrive after its readmission. Every
+  membership has a generation: the owner's `Create` is its generation 0, and each `Add` of a
+  member carries the next one (0, then one more per readmission). An `Add` of a higher
+  generation starts a new membership even if the member is listed. A `Leave` and every
+  envelope name the author's generation they were sent in: an older one than known is stale
+  (ignored, or the message dropped), the current one applies, and a newer one (whose `Add` has
+  not arrived) is parked with everything after it from that author until it has, so every
+  arrival order ends in the same roster (unit test
+  `leave_and_readmission_converge_in_every_arrival_order`). `Remove` needs no generation: only
+  the owner adds and removes, in one ordered log, so a `Remove` always ends the generation the
+  owner last added. Olm sessions belong to a generation: when a member's membership starts
+  again or ends, the others drop their sessions with it, and it drops all of its own in the
+  room, so nobody encrypts on a session the other side no longer has.
 - **Encryption** (`src/crypto/`): every identity has one Olm account (Curve25519 identity key
   plus one fallback key, published in its knock and embedded by the owner in its `Add`). The
   two keys are **signed by the member** with its node key (Ed25519 over a context string ‖
@@ -103,22 +119,36 @@ pre-1.0; atch's own composition of them is **unaudited**.
   of version 1's 8-byte truncated ones; both sides must use the same version).
   Each member keeps Olm sessions **per (room, peer)**, at most 4 (the most recently used
   first, Matrix-style), started from the peer's fallback key. An `Envelope` carries a random
-  sender-chosen 32-byte id, the body encrypted once with XChaCha20-Poly1305 under a fresh
-  32-byte content key (associated data: room id, author, envelope id), and that content key
-  wrapped for each current member through its Olm session. A message's id is derived from
-  (room, author, envelope id) and messages are deduplicated on it.
-- **Receiving** (`src/daemon/receive.rs`): a message is accepted only from a current member
-  in our view. One from a removed member, or one that left, is dropped. One from an author
-  whose `Add` we have not seen yet (the owner's log syncs independently) is **parked** in a
-  persistent, bounded queue (256 per author, 1024 per room; the oldest go first) and retried
-  in order when the `Add` arrives. For each operation the effect (message, name, file offer,
-  membership change, parked message), the advanced Olm sessions and a per-(room, author)
+  sender-chosen 32-byte id, the author's generation, the body encrypted once with
+  XChaCha20-Poly1305 under a fresh 32-byte content key (associated data: room id, author,
+  envelope id), and that content key wrapped for each recipient through its Olm session. What
+  the Olm message carries is the content key bound to its envelope (key ‖ room id ‖ envelope id
+  ‖ body-or-nudge), checked on opening, so a wrap copied into another room or envelope (also a
+  body-less nudge) opens nothing and its session changes are not kept. A message's id is
+  derived from (room, author, envelope id) and messages are deduplicated on it.
+- **Receiving** (`src/daemon/receive.rs`): a message is accepted only in its author's current
+  generation in our view. One from a membership that is over (removed, left, or readmitted
+  since) is dropped. One from a generation whose `Add` we have not seen yet (the owner's log
+  syncs independently) is **parked** in a persistent queue, and so is everything after it from
+  that author (also a `Leave`), so an author's operations are applied in its log order. They
+  are applied, oldest first, once that `Add` arrives, each selected and removed in the
+  transaction that applies it, by the event processor alone. Parked messages are bounded (256
+  per author, 1024 per room; the oldest go first); parked `Leave`s are never dropped. For each
+  operation the effect (message, name, file offer, membership change with the change of our
+  own room state, parked operation), the advanced Olm sessions and a per-(room, author)
   "processed up to" mark are written in **one SQLite transaction**, then the operation is
   acknowledged; anything at or below the mark is skipped, so a replay never decrypts twice.
-- **Sending** (`src/daemon/send.rs`): sealing advances the sessions, so one transaction stores
-  them together with the plaintext in an outbox and our own copy of the message; then the
-  envelope is published and its outbox row marked sent. Unsent rows are sealed again (fresh
-  keys, same envelope id) and published on start; receivers deduplicate.
+  What is not durable (events, opening and closing subscriptions, knocking) follows the
+  commit; on start the daemon subscribes and knocks according to the committed room states.
+- **Sending** (`src/daemon/send.rs`): one transaction stores our own copy of the message and
+  its plaintext in an outbox, with its recipients: the members in our view, each at its
+  generation. The room's outbox is then published oldest first: each message is sealed (its
+  advanced sessions stored before publishing), published and removed. One that was sealed but
+  perhaps not published (the publish failed, or the daemon stopped) is sealed again (fresh
+  keys, same envelope id; receivers deduplicate), only for its own recipients that are still
+  members in the same generation, so a member added in between never gets it. A room's
+  outbox stops at its first failure (nothing overtakes it) and is retried with backoff (1 s up
+  to every 30 s) and on start, each room on its own.
 - **Wedged sessions**: if our sessions with a member cannot decrypt its key for us, the
   message is logged and dropped (the log must not stall), and we start a fresh outbound
   session with that member and publish a body-less "nudge" on it (at most once per 30 s per
@@ -137,25 +167,32 @@ pre-1.0; atch's own composition of them is **unaudited**.
   addresses) and an optional caption. Receivers store the offer as a message at once
   (`status: offered`, visible in `recv`/`msg list`/TUI) and, up to `--auto-fetch-max`
   (`ATCH_AUTO_FETCH_MAX`, default 1 GiB), fetch the ciphertext in the background directly
-  from the sender's endpoint, verified against the hash while streaming: `fetching` →
+  from the sender's endpoint (at most 4 transfers at once), verified against the hash while
+  streaming and never requesting more than the offered size: `fetching` →
   `ready`, or `failed` after an attempt fails (retried after 2 s, 5 s, 15 s, 1 min, 3 min,
   again on every daemon start and on `file save`; interrupted transfers resume). `file save`
   fetches if needed (waiting up to `--timeout`, default 60 s), then decrypts streaming into
-  a new hidden temporary file next to the target and hard-links it into place only once every
-  segment authenticated, so it never writes through or replaces anything at the target. The
+  a new hidden temporary file (mode 0600, removed whatever happens) next to the target and
+  hard-links it into place only once every segment authenticated, so it never writes through
+  or replaces anything at the target; the saved file is 0600 too. The
   blobs endpoint is a second iroh endpoint (p2panda does not expose its own), with its own
   key, the same relays, no address lookup, and the same UDP ports after a restart, so offers
-  stay fetchable without a relay. There is no size limit and **no garbage collection**:
-  blobs (sent and fetched) stay in `blobs/` until the data dir is deleted.
+  stay fetchable without a relay (a port that cannot be had again is logged). Files are
+  limited to about 256 TiB (2³² segments; larger offers are dropped) and there is **no garbage
+  collection**: blobs (sent and fetched) stay in `blobs/` until the data dir is deleted.
 - **Joining**: an invite code holds the owner's id, the room nonce (so the room id) and a
   fresh 32-byte random **invite secret**. The owner listens for knocks on a p2panda topic
   derived from that secret (never the room id) until the invite expires. The joiner subscribes
   to the room and publishes a signed knock carrying its Olm keys on the secret topic. The
   owner adds the knock's author (`Add` with those keys) while that very invite is unexpired
-  with uses left. A use is counted per (invite, member) and only after the `Add`; a member
-  that left and knocks again on the same invite comes back without spending another use. A
-  knock on a used-up invite, or from a member we removed (never re-admitted automatically),
-  is listed by `room pending` for a manual `room admit`. Only the owner can invite, admit or
+  with uses left. A use is counted per (invite, member) and reserved in the database before the
+  `Add` is published (a crash in between cannot hand it out twice); until the `Add` is applied
+  the reservation is retried without spending another use, and one member is admitted on one
+  invite however many it knocked on. A member that left and knocks again on the same invite
+  comes back without spending another use. A knock on a used-up invite, or from a member we
+  removed (never re-admitted automatically), is listed by `room pending` (every knock not yet
+  settled by an `Add`) for a manual `room admit`. A knock with an expired code never reaches
+  the owner, which stops listening on an invite when it expires. Only the owner can invite, admit or
   remove (`not_permitted` otherwise). When anyone is added, every member re-announces its
   display name (encrypted), so the newcomer learns the names.
 - **Leaving**: `room leave` publishes a `Leave`; the others stop encrypting to us and drop
@@ -194,7 +231,10 @@ What you get:
 - **New members cannot read history.** Content keys are wrapped only for members at send
   time (test `new_member_reads_only_messages_after_joining`).
 - **Removed members cannot read later messages** sent by members that have processed the
-  removal: their key is no longer wrapped for it and sessions with it are dropped.
+  removal: their key is no longer wrapped for it and sessions with it are dropped (test
+  `removed_members_are_not_heard_and_get_nothing` checks the recipient list). A message
+  queued before a member was added (or readmitted) is never sealed for it, also when it is
+  sealed again after a crash (`a_queued_message_is_not_disclosed_to_a_member_added_later`).
 - **Forward secrecy for content keys** once a session's ratchet has advanced (both sides have
   sent on it); see the limits below for the first messages.
 
@@ -218,8 +258,10 @@ Limits you must know:
   any node that asks; atch has no block list.
 - **Anyone who knows the room id can write to its topic.** atch ignores membership
   operations not from the owner and parks messages from non-members, but a flood of messages
-  from made-up authors evicts legitimately parked ones (the per-room cap is shared) and
-  p2panda stores (and re-syncs) whatever it ingests before atch looks at it.
+  from made-up authors evicts legitimately parked ones (the per-room cap is shared), their
+  parked `Leave`s are kept without bound, every author adds a row to the "processed" marks,
+  and p2panda stores (and re-syncs) whatever it ingests before atch looks at it. The node's
+  queue of operations waiting for the daemon is unbounded too.
 - **No transcript consistency.** A sender can wrap different content keys for different
   members (some see a message, some see a tampered one); nobody can tell that all members
   saw the same thing. Messages dropped as undecryptable (wedged sessions) are lost for that
@@ -235,18 +277,20 @@ Limits you must know:
 - The network id is not secret (p2panda exchanges it in the clear); the relay sees which
   nodes connect but not content.
 - **File content needs the sender online.** Text messages are caught up from any member;
-  a file's ciphertext is served only by its sender's daemon (other members that fetched it
-  do not serve it). Until a receiver fetched it, the file is unavailable whenever the sender
-  is offline (`file save` exits 8), and gone if the sender deletes its data dir. A sender
-  whose remembered UDP port was taken after a restart gets a new one; its earlier offers are
-  then only reachable through a relay.
-- **The blobs endpoint has no access control.** It serves any blob in the store to anyone
-  who asks for its hash. Hashes are only in (encrypted) offers and the content is
+  an offer names only its sender's blobs endpoint, so a receiver fetches only from there
+  (other members that fetched it hold the ciphertext and would serve it by hash, but nobody
+  asks them). Until a receiver fetched it, the file is unavailable whenever the sender is
+  offline (`file save` exits 8), and gone if the sender deletes its data dir. A sender whose
+  remembered UDP port was taken after a restart gets a new one; its earlier offers are then
+  only reachable through a relay.
+- **The blobs endpoint has no access control.** It serves any blob in the store (ours and
+  those we fetched) to anyone who asks for its hash. Hashes are only in (encrypted) offers and the content is
   ciphertext, so this reveals at most whether we hold a blob of a known hash. Offers reveal
   the sender's blobs endpoint id and direct IP addresses (also LAN ones) to every member,
   and a receiver connects to whatever addresses an offer names (at most 16).
 - **The sender chooses a file's name, size and content**; the name is reduced to one safe
-  path component, and the fetch aborts once the provider sends more than the offered size.
+  path component, and only the offered size is ever requested from the provider (a blob of
+  another size fails the fetch, also one already in the store).
 
 ## p2panda notes
 
@@ -293,5 +337,5 @@ Integration tests are hermetic: `ATCH_RELAY=none`, a random `ATCH_NETWORK` per t
 found over mDNS on localhost (how p2panda's own tests connect nodes). They need multicast on
 the loopback/LAN interface, so they do not run inside the Nix build sandbox.
 
-Future work: rotating fallback keys / one-time keys, removal epochs, other members serving
-the files they fetched, blob garbage collection, multi-device identities.
+Future work: rotating fallback keys / one-time keys, removal epochs, offers naming other
+members that fetched a file as providers, blob garbage collection, multi-device identities.

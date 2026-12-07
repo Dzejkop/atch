@@ -24,15 +24,18 @@ use thiserror::Error;
 pub enum RoomOp {
     /// The owner's first operation: the room exists and the owner is its first member.
     Create { keys: MemberKeys },
-    /// The owner admits `member` with the encryption keys `member` signed (taken from its knock).
+    /// The owner admits `member` with the encryption keys `member` signed (taken from its knock),
+    /// as that member's `generation`: 0 the first time, one more on every readmission (see
+    /// [`crate::membership`]).
     Add {
         member: ByteArray<32>,
         keys: MemberKeys,
+        generation: u64,
     },
-    /// The owner removes `member`.
+    /// The owner removes `member` (at whatever generation the owner's log last added it).
     Remove { member: ByteArray<32> },
-    /// The author leaves the room.
-    Leave,
+    /// The author leaves the room, ending its membership `generation`.
+    Leave { generation: u64 },
     /// An end-to-end encrypted application message.
     Message(Envelope),
 }
@@ -55,6 +58,8 @@ pub struct Envelope {
     /// Chosen at random by the author; [`crate::ids::MessageId::derive`] turns it into the
     /// message id.
     pub id: ByteArray<32>,
+    /// The author's membership generation it sent this in (see [`crate::membership`]).
+    pub generation: u64,
     /// `None` for a "nudge", which only moves the recipients' Olm sessions along.
     pub body: Option<Sealed>,
     pub recipients: Vec<Wrapped>,

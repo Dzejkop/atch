@@ -8,7 +8,7 @@ use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use super::rooms::access_level;
 use super::{Store, StoreError, Tx, now_ms, parse};
 use crate::ids::{MemberId, RoomId};
-use crate::membership::{Change, Roster};
+use crate::membership::{Change, Entry, Roster};
 use crate::model::{Access, Member, MemberState};
 use crate::wire::MemberKeys;
 
@@ -154,7 +154,11 @@ impl Tx {
     ) -> Result<(), StoreError> {
         let now = now_ms() as i64;
         match change {
-            Change::Added { member, keys } => {
+            Change::Added {
+                member,
+                generation,
+                keys,
+            } => {
                 let access = if *member == owner {
                     Access::Owner
                 } else {
@@ -162,11 +166,12 @@ impl Tx {
                 };
                 sqlx::query(
                     "INSERT INTO members
-                        (room_id, member_id, state, access, identity_key, fallback_key,
-                         key_signature, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (room_id, member_id, state, access, generation, identity_key,
+                         fallback_key, key_signature, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                      ON CONFLICT (room_id, member_id) DO UPDATE SET
                         state = excluded.state, access = excluded.access,
+                        generation = excluded.generation,
                         identity_key = excluded.identity_key,
                         fallback_key = excluded.fallback_key,
                         key_signature = excluded.key_signature, left_at = NULL,
@@ -176,6 +181,7 @@ impl Tx {
                 .bind(member.to_hex())
                 .bind(MemberState::Member.as_str())
                 .bind(access.as_str())
+                .bind(*generation as i64)
                 .bind(keys.identity.as_slice())
                 .bind(keys.fallback.as_slice())
                 .bind(keys.signature.as_slice())
@@ -252,26 +258,26 @@ async fn roster(conn: &mut SqliteConnection, room: RoomId) -> Result<Option<Rost
         return Ok(None);
     };
     let mut roster = Roster::new(parse("rooms.owner", owner)?);
+    // Everyone ever added has a generation (knockers that never were do not).
     let rows = sqlx::query(
-        "SELECT member_id, state, identity_key, fallback_key, key_signature FROM members
-         WHERE room_id = ? AND state IN ('member', 'removed', 'left')",
+        "SELECT member_id, state, generation, identity_key, fallback_key, key_signature
+         FROM members WHERE room_id = ? AND generation IS NOT NULL",
     )
     .bind(room.to_hex())
     .fetch_all(&mut *conn)
     .await?;
     for row in rows {
         let member: MemberId = parse("members.member_id", row.try_get("member_id")?)?;
-        if member == roster.owner {
-            // The owner is only ever a member through its `Create`.
-            roster.created = true;
-        }
-        if state(row.try_get("state")?)? == MemberState::Member {
-            let keys = keys(&row)?.ok_or(StoreError::Corrupt {
-                column: "members.identity_key",
-                value: format!("member {member} without keys"),
-            })?;
-            roster.members.insert(member, keys);
-        }
+        let keys = keys(&row)?.ok_or(StoreError::Corrupt {
+            column: "members.identity_key",
+            value: format!("member {member} without keys"),
+        })?;
+        let entry = Entry {
+            generation: row.try_get::<i64, _>("generation")? as u64,
+            keys,
+            current: state(row.try_get("state")?)? == MemberState::Member,
+        };
+        roster.entries.insert(member, entry);
     }
     Ok(Some(roster))
 }
@@ -338,13 +344,14 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !roster.created && roster.members.is_empty(),
+            !roster.created() && roster.entries.is_empty(),
             "pending is no member"
         );
 
         with_tx(&store, async |tx| {
             let added = |member, byte| Change::Added {
                 member,
+                generation: 0,
                 keys: keys(byte),
             };
             tx.apply_change(room, owner, &added(owner, 9), 0).await?;
@@ -355,8 +362,8 @@ mod tests {
         let roster = with_tx(&store, async |tx| tx.roster(room).await)
             .await
             .unwrap();
-        assert!(roster.created);
-        assert_eq!(roster.members.len(), 3);
+        assert!(roster.created());
+        assert_eq!(roster.members().count(), 3);
         let members = store.members(room, &[MemberState::Member]).await.unwrap();
         let access = |id| members.iter().find(|m| m.id == id).unwrap().access;
         assert_eq!(access(owner), Some(Access::Owner));
@@ -395,8 +402,8 @@ mod tests {
             with_tx(&store, async |tx| tx.roster(room).await)
                 .await
                 .unwrap()
-                .members
-                .len(),
+                .members()
+                .count(),
             1
         );
     }

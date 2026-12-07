@@ -7,15 +7,20 @@
 //! owner's room may not be ready yet when a knock arrives (right after a restart), so the room
 //! becoming ready re-checks the knocks that are still waiting ([`Daemon::admit_waiting`]).
 //!
-//! A use of an invite is counted only after the member was added, and per (invite, member), so
-//! replayed or repeated knocks never count twice. (If the daemon dies in the instant between
-//! adding a member and recording it, that one admission is not counted.) Members we removed are
-//! never re-admitted automatically: their knock is reported as a join request instead. A member
-//! that left comes back with a knock made after it left, without spending another use.
+//! A use of an invite is counted per (invite, member), so replayed or repeated knocks never
+//! count twice, and it is reserved in the database before the `Add` is published: a crash in
+//! between cannot hand the same use to someone else. Until the `Add` is applied (which settles
+//! the member's knocks), the reservation is retried without spending another use: on the next
+//! knock, room event or start. One pass admits a member at most once, however many invites it
+//! knocked on (the one with a reserved use first). Members we removed are never re-admitted
+//! automatically: their knock is reported as a join request instead. A member that left comes
+//! back with a knock made after it left, without spending another use.
 //!
 //! We keep listening on an invite until it expires: a knock on a used-up invite is a join
-//! request for `room admit`.
+//! request for `room admit` (`room pending` lists every knock not settled by an `Add`). A knock
+//! with an expired code never reaches us.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -157,12 +162,13 @@ impl Daemon {
         Ok(())
     }
 
-    /// Adds the authors of waiting knocks on `room`'s live invites (only `member`'s, if given),
-    /// if we own the room. Returns whether anyone was added. Failures to add are logged and
-    /// retried on the next event about the room or member.
+    /// Adds the authors of waiting knocks on `room`'s invites (only `member`'s, if given), if we
+    /// own the room: on a reserved use, or on one reserved now. Returns whether anyone was
+    /// added. Failures to add are logged and retried on the next event about the room or
+    /// member.
     ///
     /// Called from the event loop, so it does not wait for its `Add` to be applied; a second
-    /// `Add` of the same member before that is harmless (it changes nothing).
+    /// `Add` of the same generation before that is harmless (it changes nothing).
     pub(super) async fn admit_waiting(
         &self,
         room: RoomId,
@@ -171,35 +177,45 @@ impl Daemon {
         if !self.is_owner(room).await? {
             return Ok(false);
         }
+        // Members decided on in this pass: one use each, even if publishing fails.
+        let mut decided = HashSet::new();
         let mut admitted = false;
         for knock in self.store.waiting_knocks(room, member).await? {
             let (invite, member) = (knock.invite.id, knock.member);
-            let state = self.store.member_state(room, member).await?;
-            if !matches!(state, Some(MemberState::Pending | MemberState::Left)) {
-                // Already a member, or removed by us.
+            if decided.contains(&member) {
                 continue;
             }
-            // Re-read: a previous knock in this loop may have used the invite up.
+            let state = self.store.member_state(room, member).await?;
             let now = now_ms();
-            let usable = self.store.invite(invite).await?.is_some_and(|row| {
-                row.is_live(now) || (knock.readmission && now < row.expires_at_ms)
-            });
+            let usable = match state {
+                // Already a member, or removed by us.
+                Some(MemberState::Member | MemberState::Removed) | None => false,
+                // Reserved, but its `Add` was not applied (yet): finish what was decided.
+                Some(MemberState::Pending) if knock.reserved => true,
+                // Left and knocked again on the invite that admitted it.
+                Some(MemberState::Left) if knock.reserved => now < knock.invite.expires_at_ms,
+                Some(MemberState::Pending | MemberState::Left) => {
+                    self.store.member_keys(room, member).await?.is_some()
+                        && self.store.reserve(invite, member, now).await?
+                }
+            };
             if !usable {
                 continue;
             }
+            decided.insert(member);
             let Some(keys) = self.store.member_keys(room, member).await? else {
                 continue;
             };
             let add = RoomOp::Add {
                 member: serde_bytes::ByteArray::new(*member.as_bytes()),
                 keys,
+                generation: self.next_generation(room, member).await?,
             };
             if let Err(err) = self.publish_membership(room, add, false).await {
                 warn!(room = %room.short(), member = %member.short(),
                     "cannot add invited member yet: {err}");
                 continue;
             }
-            self.store.record_admission(invite, member, now).await?;
             admitted = true;
             info!(room = %room.short(), member = %member.short(),
                 invite = %invite.short(), "admitted by invite");

@@ -47,7 +47,16 @@ impl Tx {
         Ok(())
     }
 
-    /// Forgets our sessions with `peer` in `room` (it is no longer a member).
+    /// Forgets our sessions with everyone in `room` (our own membership started or ended).
+    pub async fn drop_room_sessions(&mut self, room: RoomId) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM sessions WHERE room_id = ?")
+            .bind(room.to_hex())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets our sessions with `peer` in `room` (its membership started or ended).
     pub async fn drop_sessions(&mut self, room: RoomId, peer: MemberId) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM sessions WHERE room_id = ? AND peer = ?")
             .bind(room.to_hex())
@@ -85,6 +94,16 @@ mod tests {
         with_tx(&store, async |tx| tx.drop_sessions(r1, peer).await).await;
         assert!(
             with_tx(&store, async |tx| tx.sessions(r1, peer).await)
+                .await
+                .is_empty()
+        );
+        with_tx(&store, async |tx| {
+            tx.save_sessions(r2, peer, &pickles).await
+        })
+        .await;
+        with_tx(&store, async |tx| tx.drop_room_sessions(r2).await).await;
+        assert!(
+            with_tx(&store, async |tx| tx.sessions(r2, peer).await)
                 .await
                 .is_empty()
         );

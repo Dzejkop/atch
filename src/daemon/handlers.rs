@@ -1,5 +1,6 @@
 //! RPC request handlers.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -56,9 +57,7 @@ impl Daemon {
             Request::RoomMembers { room } => {
                 json(self.room_members(&room, MemberState::Member).await?)
             }
-            Request::RoomPending { room } => {
-                json(self.room_members(&room, MemberState::Pending).await?)
-            }
+            Request::RoomPending { room } => json(self.join_requests(&room).await?),
             Request::RoomAdmit { room, member } => json(self.room_admit(&room, &member).await?),
             Request::RoomRemove { room, member } => json(self.room_remove(&room, &member).await?),
             Request::RoomLeave { room } => json(self.room_leave(&room).await?),
@@ -233,6 +232,29 @@ impl Daemon {
         Ok(self.store.members(row.id, &[state]).await?)
     }
 
+    /// Who knocked and is waiting for `room admit`: anyone with a knock not settled by an
+    /// `Add` (also a member we removed, or one that left and knocked again).
+    pub(super) async fn join_requests(&self, room: &str) -> Result<Vec<Member>, RpcError> {
+        let row = self.resolve_room(room).await?;
+        let waiting: HashSet<_> = self
+            .store
+            .waiting_knocks(row.id, None)
+            .await?
+            .into_iter()
+            .map(|knock| knock.member)
+            .collect();
+        let states = [
+            MemberState::Pending,
+            MemberState::Removed,
+            MemberState::Left,
+        ];
+        let members = self.store.members(row.id, &states).await?;
+        Ok(members
+            .into_iter()
+            .filter(|m| waiting.contains(&m.id))
+            .collect())
+    }
+
     /// Adds someone who knocked (on any invite, even a used-up or expired one), was removed, or
     /// left. Owner only.
     async fn room_admit(&self, room: &str, member: &str) -> Result<MemberRef, RpcError> {
@@ -257,6 +279,7 @@ impl Daemon {
         let add = RoomOp::Add {
             member: ByteArray::new(*member.id.as_bytes()),
             keys,
+            generation: self.next_generation(row.id, member.id).await?,
         };
         self.publish_membership(row.id, add, true).await?;
         Ok(MemberRef {
@@ -290,11 +313,18 @@ impl Daemon {
     /// to us), and stops syncing it either way.
     async fn room_leave(&self, room: &str) -> Result<Room, RpcError> {
         let id = self.resolve_room(room).await?.id;
-        if self.store.member_state(id, self.me()).await? == Some(MemberState::Member) {
-            self.publish_membership(id, RoomOp::Leave, true).await?;
+        let ours = {
+            let mut tx = self.store.begin().await?;
+            let roster = tx.roster(id).await?;
+            tx.commit().await?;
+            roster.and_then(|roster| roster.current(self.me()).map(|entry| entry.generation))
+        };
+        if let Some(generation) = ours {
+            self.publish_membership(id, RoomOp::Leave { generation }, true)
+                .await?;
         }
         // Applying our `Leave` did this already; a room we were only joining ends here.
-        self.on_gone(id, false).await?;
+        self.leave_locally(id).await?;
         self.room(id).await
     }
 

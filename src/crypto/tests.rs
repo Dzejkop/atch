@@ -41,7 +41,14 @@ impl Party {
         let id = random::<32>().unwrap();
         let (envelope, skipped) = self
             .account
-            .seal(ROOM, self.id, id, body.map(str::as_bytes), &mut recipients)
+            .seal(
+                ROOM,
+                self.id,
+                0,
+                id,
+                body.map(str::as_bytes),
+                &mut recipients,
+            )
             .unwrap();
         assert!(skipped.is_empty());
         for recipient in recipients {
@@ -176,6 +183,37 @@ fn bodies_are_bound_to_room_author_and_id() {
     assert_eq!(b.open(&a, &envelope), body("bound"));
 }
 
+/// The content key is wrapped for one envelope: the same Olm message in an envelope of another
+/// room or with another id, or with a body added to a nudge (or taken from a message), opens
+/// nothing, also when there is no body whose associated data would catch it.
+#[test]
+fn wraps_are_bound_to_their_envelope() {
+    let (mut a, mut b) = (Party::new(), Party::new());
+    let nudge = a.seal(&[&b], None);
+    let message = a.seal(&[&b], Some("x"));
+    let other_room = RoomId::from_bytes([8; 32]);
+    let mut moved = nudge.clone();
+    moved.id = serde_bytes::ByteArray::new([0; 32]);
+    let mut with_body = nudge.clone();
+    with_body.body = message.body.clone();
+    let mut without_body = message.clone();
+    without_body.body = None;
+
+    // As in `bodies_are_bound_to_room_author_and_id`, every attempt starts from b's pristine
+    // state (the daemon does not keep sessions a tampered envelope changed).
+    assert_eq!(b.open_in(other_room, &a, &nudge), Opened::Tampered);
+    b.sessions.clear();
+    assert_eq!(b.open(&a, &moved), Opened::Tampered);
+    b.sessions.clear();
+    assert_eq!(b.open(&a, &with_body), Opened::Tampered);
+    b.sessions.clear();
+    assert_eq!(b.open(&a, &nudge), Opened::Nudge);
+    assert_eq!(b.open(&a, &without_body), Opened::Tampered);
+    b.sessions.clear();
+    assert_eq!(b.open(&a, &nudge), Opened::Nudge);
+    assert_eq!(b.open(&a, &message), body("x"));
+}
+
 #[test]
 fn sessions_survive_pickling() {
     let (mut a, mut b) = (Party::new(), Party::new());
@@ -263,7 +301,7 @@ fn unusable_recipient_keys_are_skipped() {
     ];
     let (envelope, skipped) = a
         .account
-        .seal(ROOM, a.id, [1; 32], Some(b"x"), &mut recipients)
+        .seal(ROOM, a.id, 0, [1; 32], Some(b"x"), &mut recipients)
         .unwrap();
     assert_eq!(skipped, [MemberId::from_bytes([9; 32])]);
     assert_eq!(envelope.recipients.len(), 1);
@@ -282,7 +320,7 @@ fn sessions_need_keys_signed_by_their_member() {
     }];
     let (envelope, skipped) = a
         .account
-        .seal(ROOM, a.id, [1; 32], Some(b"x"), &mut substituted)
+        .seal(ROOM, a.id, 0, [1; 32], Some(b"x"), &mut substituted)
         .unwrap();
     assert_eq!(skipped, [b.id]);
     assert!(envelope.recipients.is_empty());

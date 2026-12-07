@@ -55,3 +55,24 @@ async fn a_blob_is_fetched_directly_from_its_provider() {
     assert!(matches!(err, BlobsError::Unreachable(_)), "{err}");
     assert!(started.elapsed() <= CONNECT_TIMEOUT + Duration::from_secs(2));
 }
+
+/// A blob larger than offered is refused, and retrying never stores more than the offered size
+/// of it (rounded up to a chunk).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_larger_than_offered_is_never_stored_beyond_the_offer() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (blobs(&dir_a).await, blobs(&dir_b).await);
+    let data: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+    let blob = a.add(chunks(&data)).await.unwrap();
+    let offered = 10_000;
+    for _ in 0..3 {
+        assert!(b.fetch(blob, offered, &a.provider()).await.is_err());
+    }
+    let stored = b.store.observe(hash(blob)).await.unwrap().ranges;
+    assert!(!stored.is_empty());
+    assert!(
+        (stored.clone() - &ChunkRanges::bytes(..offered)).is_empty(),
+        "{stored:?}"
+    );
+    assert!(!b.has(blob).await.unwrap());
+}

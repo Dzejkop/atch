@@ -45,6 +45,22 @@ impl Ports {
         }
     }
 
+    /// Logs each address family whose port is not the remembered one: the direct addresses
+    /// in offers made before changed.
+    pub fn warn_if_moved(self, remembered: Ports) {
+        for (family, was, now) in [
+            ("IPv4", remembered.v4, self.v4),
+            ("IPv6", remembered.v6, self.v6),
+        ] {
+            if was != 0 && was != now {
+                tracing::warn!(
+                    "blobs {family} port moved from {was} to {now}; offers made before this \
+                     restart are reachable on it only through a relay"
+                );
+            }
+        }
+    }
+
     /// Remembers the ports (best effort: losing them only costs stale offers).
     pub fn save(self, path: &Path) {
         let tmp = path.with_extension("tmp");

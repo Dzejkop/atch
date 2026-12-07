@@ -1,23 +1,23 @@
-//! Dispatching node events, and room lifecycle: joining, being removed, leaving, announcing
+//! Dispatching node events, resuming after a start, leaving a room locally, and announcing
 //! our name.
 //!
 //! Every handler is idempotent: p2panda replays unacknowledged operations after a restart and
 //! may deliver an operation more than once. An operation is acknowledged only after it was
 //! applied (see [`super::Daemon::process_node_events`]), so a crash in between means a replay,
 //! never a loss. Handlers return an error only for failures that must stop the daemon (the
-//! database, the file store, corrupted keys); network-side failures (publishing, admitting) are
-//! logged and retried by later events.
+//! database, the file store, corrupted keys); network-side failures are logged and retried: queued
+//! messages by the outbox retrier, admissions by later events.
 
 use std::sync::PoisonError;
 use std::time::Duration;
 
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::warn;
 
-use super::{Daemon, DaemonError};
+use super::{Daemon, DaemonError, receive};
 use crate::crypto::CryptoError;
-use crate::ids::RoomId;
-use crate::model::{Event, MemberState, RoomRef, RoomState};
+use crate::ids::{MemberId, RoomId};
+use crate::model::{MemberState, RoomRef, RoomState};
 use crate::node::{Ack, NodeError, NodeEvent};
 use crate::rpc::{ErrorKind, RpcError};
 use crate::store::{RoomRow, StoreError, now_ms};
@@ -64,7 +64,8 @@ pub(super) fn into_ack(event: NodeEvent) -> Option<Ack> {
 
 impl Daemon {
     /// Re-subscribes to every room we are in or waiting to join, and knocks again on the
-    /// invites of rooms we are joining.
+    /// invites of rooms we are joining: the node's subscriptions follow the committed room
+    /// states (whatever a crash interrupted after a commit).
     pub(super) async fn open_rooms(&self) -> Result<(), DaemonError> {
         let rows = self.store.room_rows().await?;
         let keys = self.olm.lock().await.keys();
@@ -80,19 +81,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Picks up work a previous run left unfinished: our unpublished messages, parked
-    /// messages whose authors are members by now, and files not fetched yet. Failures are
-    /// logged; the work stays queued.
+    /// Picks up work a previous run left unfinished: our unpublished messages, files not
+    /// fetched yet, our name where it was not announced, and knocks on rooms we own that were
+    /// not acted on. (Parked operations are the event processor's, see
+    /// [`Daemon::process_node_events`].) Failures are logged; the work stays queued.
     pub(super) async fn resume(&self) {
         self.resume_fetches().await;
-        if let Err(err) = self.flush_outbox().await {
-            warn!("cannot publish queued messages: {err}");
+        if !self.flush_outbox().await {
+            self.outbox_retry.notify_one();
         }
+        self.announce.notify_one();
         match self.store.room_rows().await {
             Ok(rows) => {
-                for row in rows {
-                    if let Err(err) = self.drain_parked(row.id).await {
-                        warn!(room = %row.id.short(), "cannot process parked messages: {err}");
+                for row in rows.iter().filter(|row| row.state == RoomState::Joined) {
+                    if let Err(err) = self.admit_waiting(row.id, None).await {
+                        warn!(room = %row.id.short(), "cannot admit waiting knocks: {err}");
                     }
                 }
             }
@@ -137,63 +140,20 @@ impl Daemon {
         }
     }
 
-    /// We became a member of `room` (the owner's `Add` of us, or our own `Create`).
-    pub(super) async fn on_admitted(&self, room: RoomId) -> Result<(), EventError> {
-        {
-            let _lifecycle = self.lifecycle.lock().await;
-            let Some(row) = self.store.room(room).await? else {
-                return Ok(());
-            };
-            if row.state == RoomState::Joining {
-                self.store.set_room_state(room, RoomState::Joined).await?;
-                self.publish_event(Event::RoomJoined {
-                    room: RoomRef {
-                        id: room,
-                        name: row.name.clone(),
-                    },
-                });
-            }
-            if let Some(invite) = row.join_invite {
-                self.node.stop_knocking(invite).await;
-                self.store.set_join_invite(room, None).await?;
-            }
-        }
-        let name = self.identity().name().to_owned();
-        self.store.set_member_name(room, self.me(), &name).await?;
-        self.announce.notify_one();
-        // In a room we own: admit knockers that were waiting for the room to exist.
-        self.admit_waiting(room, None).await?;
-        Ok(())
-    }
-
-    /// We are no longer a member of `room`: removed by the owner, or we left.
-    pub(super) async fn on_gone(&self, room: RoomId, removed: bool) -> Result<(), EventError> {
+    /// Ends our membership of `room` locally (we left, or give up joining): see
+    /// [`receive::end_membership`].
+    pub(super) async fn leave_locally(&self, room: RoomId) -> Result<(), EventError> {
         let _lifecycle = self.lifecycle.lock().await;
-        let Some(row) = self.store.room(room).await? else {
+        let mut tx = self.store.begin().await?;
+        let Some(row) = tx.room(room).await? else {
             return Ok(());
         };
-        if !row.state.is_active() {
-            return Ok(());
+        let transition = receive::end_membership(&mut tx, &row, false).await?;
+        tx.commit().await?;
+        match transition {
+            Some(transition) => self.after_transition(room, transition).await,
+            None => Ok(()),
         }
-        let state = if removed {
-            RoomState::Ejected
-        } else {
-            RoomState::Left
-        };
-        self.store.set_room_state(room, state).await?;
-        self.store.drop_outgoing(room).await?;
-        if let Some(invite) = row.join_invite {
-            self.node.stop_knocking(invite).await;
-            self.store.set_join_invite(room, None).await?;
-        }
-        self.node.close_room(room).await;
-        if removed && row.state == RoomState::Joined {
-            info!(room = %room.short(), "we were removed from the room");
-            self.publish_event(Event::RoomEjected {
-                room: self.room_ref(room).await?,
-            });
-        }
-        Ok(())
     }
 
     /// Announces our display name in every room where the current members have not seen it
@@ -249,6 +209,18 @@ impl Daemon {
             .await?
             .is_some_and(|row| row.owner == self.me());
         Ok(owner && self.store.member_state(room, self.me()).await? == Some(MemberState::Member))
+    }
+
+    /// The generation `member` gets when we add it to `room` next.
+    pub(super) async fn next_generation(
+        &self,
+        room: RoomId,
+        member: MemberId,
+    ) -> Result<u64, StoreError> {
+        let mut tx = self.store.begin().await?;
+        let roster = tx.roster(room).await?;
+        tx.commit().await?;
+        Ok(roster.map_or(0, |roster| roster.next_generation(member)))
     }
 
     pub(super) async fn room_ref(&self, room: RoomId) -> Result<RoomRef, StoreError> {

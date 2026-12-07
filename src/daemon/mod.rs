@@ -6,7 +6,7 @@
 //!
 //! - `events`: dispatches [`NodeEvent`]s (then acks them) and handles room lifecycle changes;
 //! - `receive`: applies room operations: membership, and decrypting messages;
-//! - `send`: encrypting and publishing our own messages;
+//! - `send`: encrypting and publishing our own messages (and retrying that);
 //! - `admission`: invites and knocks: who gets added to rooms we own;
 //! - `files`: offering our files, fetching others' in the background, saving them;
 //! - `handlers`: answers RPC requests;
@@ -130,6 +130,10 @@ struct Daemon {
     progress: watch::Sender<()>,
     /// Wakes the task that announces our name where it has not been announced yet.
     announce: Notify,
+    /// Wakes the task that retries publishing the outbox (see `send.rs`).
+    outbox_retry: Notify,
+    /// Bounds how many files are fetched at once (see `files.rs`).
+    fetch_slots: tokio::sync::Semaphore,
     /// Fan-out of [`Event`]s to subscribers and internal waiters (`recv`, `room join`).
     events: broadcast::Sender<Event>,
     shutdown: watch::Sender<bool>,
@@ -173,12 +177,14 @@ pub async fn run(home: Home, config: Config) -> Result<(), DaemonError> {
     daemon.resume().await;
     let maintenance = tokio::spawn(daemon.clone().maintenance());
     let announcer = tokio::spawn(daemon.clone().announcer());
+    let retrier = tokio::spawn(daemon.clone().outbox_retrier());
     daemon.serve(listener).await;
 
     processor.abort();
     fetcher.abort();
     maintenance.abort();
     announcer.abort();
+    retrier.abort();
     daemon.blobs.shutdown().await;
     let _ = fs::remove_file(home.socket());
     let fatal = daemon
@@ -258,6 +264,8 @@ impl Daemon {
             nudged: Mutex::new(HashMap::new()),
             progress: watch::channel(()).0,
             announce: Notify::new(),
+            outbox_retry: Notify::new(),
+            fetch_slots: tokio::sync::Semaphore::new(files::MAX_CONCURRENT_FETCHES),
             events: broadcast::channel(1024).0,
             shutdown: watch::channel(false).0,
             fatal: Mutex::new(None),
@@ -396,11 +404,13 @@ impl Daemon {
     }
 
     /// Feeds node events into the database, one at a time, in arrival order. Stops the daemon
-    /// if one cannot be applied (see the module docs).
+    /// if one cannot be applied (see the module docs). It is the only task that parks and
+    /// drains parked operations (see `receive.rs`), starting with what a previous run left.
     async fn process_node_events(
         self: Arc<Self>,
         mut node_events: tokio::sync::mpsc::UnboundedReceiver<NodeEvent>,
     ) {
+        self.drain_all_parked().await;
         while let Some(event) = node_events.recv().await {
             if let Err(err) = retry(&RETRY_DELAYS, || self.apply(&event)).await {
                 self.fail(format!("cannot apply a node event: {err}"));

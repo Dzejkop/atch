@@ -1,6 +1,7 @@
 //! Rooms table.
 
 use sqlx::Row;
+use sqlx::sqlite::SqliteConnection;
 
 use super::{Store, StoreError, Tx, now_ms, parse};
 use crate::ids::{InviteId, MemberId, RoomId};
@@ -66,13 +67,8 @@ impl Store {
     }
 
     pub async fn room(&self, id: RoomId) -> Result<Option<RoomRow>, StoreError> {
-        let row = sqlx::query(
-            "SELECT id, name, owner, nonce, state, announced_name, join_invite FROM rooms WHERE id = ?",
-        )
-        .bind(id.to_hex())
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(room_row).transpose()
+        let mut conn = self.pool.acquire().await?;
+        room(&mut conn, id).await
     }
 
     async fn room_by_name(&self, name: &str) -> Result<Option<RoomRow>, StoreError> {
@@ -99,12 +95,8 @@ impl Store {
     }
 
     pub async fn set_room_state(&self, id: RoomId, state: RoomState) -> Result<(), StoreError> {
-        sqlx::query("UPDATE rooms SET state = ? WHERE id = ?")
-            .bind(state.as_str())
-            .bind(id.to_hex())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        set_room_state(&mut conn, id, state).await
     }
 
     /// Sets (or clears) the invite we knock on while joining `id`.
@@ -113,12 +105,8 @@ impl Store {
         id: RoomId,
         invite: Option<InviteId>,
     ) -> Result<(), StoreError> {
-        sqlx::query("UPDATE rooms SET join_invite = ? WHERE id = ?")
-            .bind(invite.map(|i| i.to_hex()))
-            .bind(id.to_hex())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        set_join_invite(&mut conn, id, invite).await
     }
 
     pub async fn set_announced_name(
@@ -166,6 +154,23 @@ impl Store {
 }
 
 impl Tx {
+    pub async fn room(&mut self, id: RoomId) -> Result<Option<RoomRow>, StoreError> {
+        room(&mut self.tx, id).await
+    }
+
+    pub async fn set_room_state(&mut self, id: RoomId, state: RoomState) -> Result<(), StoreError> {
+        set_room_state(&mut self.tx, id, state).await
+    }
+
+    /// See [`Store::set_join_invite`].
+    pub async fn set_join_invite(
+        &mut self,
+        id: RoomId,
+        invite: Option<InviteId>,
+    ) -> Result<(), StoreError> {
+        set_join_invite(&mut self.tx, id, invite).await
+    }
+
     /// Forgets which name we announced in `room`, so it is announced again (to a new member).
     pub async fn clear_announced_name(&mut self, id: RoomId) -> Result<(), StoreError> {
         sqlx::query("UPDATE rooms SET announced_name = NULL WHERE id = ?")
@@ -174,6 +179,42 @@ impl Tx {
             .await?;
         Ok(())
     }
+}
+
+async fn room(conn: &mut SqliteConnection, id: RoomId) -> Result<Option<RoomRow>, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, name, owner, nonce, state, announced_name, join_invite FROM rooms WHERE id = ?",
+    )
+    .bind(id.to_hex())
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(room_row).transpose()
+}
+
+async fn set_room_state(
+    conn: &mut SqliteConnection,
+    id: RoomId,
+    state: RoomState,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE rooms SET state = ? WHERE id = ?")
+        .bind(state.as_str())
+        .bind(id.to_hex())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn set_join_invite(
+    conn: &mut SqliteConnection,
+    id: RoomId,
+    invite: Option<InviteId>,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE rooms SET join_invite = ? WHERE id = ?")
+        .bind(invite.map(|i| i.to_hex()))
+        .bind(id.to_hex())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 fn room_row(row: sqlx::sqlite::SqliteRow) -> Result<RoomRow, StoreError> {

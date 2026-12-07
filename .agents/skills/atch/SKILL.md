@@ -45,11 +45,13 @@ room's **owner** (its creator) can invite, admit and remove; for anyone else the
 atch --json room join atch1p45v… --timeout 60s   # waits until admitted; prints the room
 ```
 
-If the code is used up or expired, the join request waits: the inviter sees it in
-`atch room pending ops` and can run `atch room admit ops <member>`. A timed-out join keeps
+If the code is used up, the join request waits: the inviter sees it in
+`atch room pending ops` and can run `atch room admit ops <member>`. An expired code reaches
+nobody (the owner stopped listening on it), so the join only times out: ask for a new code. A timed-out join keeps
 waiting in the background (`room list` shows `"state":"joining"`); running the same
 `room join` again is safe. If you were removed (`"state":"ejected"`), `room join` with a new
-code asks to come back, but the owner has to `room admit` you by hand. After `room leave`,
+code asks to come back, but the owner has to `room admit` you by hand (it shows up in
+`room pending`). After `room leave`,
 `room join` with a code from the owner brings you back.
 
 You can read only messages sent after you were added: earlier history in the room stays
@@ -69,6 +71,9 @@ atch --json recv --peek           # do not mark read
 atch --json recv --follow         # stream forever, one JSON message per line (no --timeout)
 atch --json msg list ops --limit 20 [--before <message-id>]   # history, never marks read
 ```
+
+`send` returns once the message is stored; if it cannot be published right away (no
+connection), the daemon keeps retrying in the background and on start, in order.
 
 A typical agent loop: `recv --timeout <d>` → act → `send` → repeat. Exit code 3 means
 nothing arrived in time; just call `recv` again. `recv` never returns your own messages.
@@ -113,7 +118,7 @@ the background as soon as they arrive; larger ones when you run `file save`.
 the target. If the sender cannot be reached it fails with exit code 8 (`unavailable`): try
 again later. If the fetch is still running at `--timeout`, it exits 3 and the fetch
 continues. It refuses to overwrite an existing file (or anything at the target name, such
-as a symlink).
+as a symlink). The saved file is readable only by you (mode 0600).
 
 ## Rooms and members
 

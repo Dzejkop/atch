@@ -24,6 +24,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Plaintext bytes per segment.
 pub const SEGMENT: usize = 64 * 1024;
 
+/// Largest file: segment indexes are 32 bits in the nonce (about 256 TiB; it also keeps sizes
+/// well inside SQLite's signed 64-bit integers).
+pub const MAX_SIZE: u64 = u32::MAX as u64 * SEGMENT as u64;
+
 /// Authentication tag bytes per segment.
 const TAG: usize = 16;
 
@@ -48,9 +52,15 @@ pub enum FileError {
     Io(#[from] io::Error),
 }
 
-/// Length of the ciphertext of a `size`-byte file.
-pub fn ciphertext_len(size: u64) -> u64 {
-    segments(size) * TAG as u64 + size
+/// Length of the ciphertext of a `size`-byte file; [`FileError::TooLarge`] beyond [`MAX_SIZE`].
+pub fn ciphertext_len(size: u64) -> Result<u64, FileError> {
+    if size > MAX_SIZE {
+        return Err(FileError::TooLarge);
+    }
+    segments(size)
+        .checked_mul(TAG as u64)
+        .and_then(|tags| tags.checked_add(size))
+        .ok_or(FileError::TooLarge)
 }
 
 fn segments(size: u64) -> u64 {
@@ -64,10 +74,8 @@ pub fn encrypt(
     size: u64,
     plaintext: impl AsyncRead + Send + Unpin + 'static,
 ) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static, FileError> {
+    ciphertext_len(size)?;
     let count = segments(size);
-    if count > u64::from(u32::MAX) {
-        return Err(FileError::TooLarge);
-    }
     let state = (cipher(&key), plaintext, 0u64);
     Ok(futures::stream::try_unfold(
         state,
@@ -104,10 +112,8 @@ pub async fn decrypt(
     mut ciphertext: impl AsyncRead + Unpin,
     mut plaintext: impl AsyncWrite + Unpin,
 ) -> Result<(), FileError> {
+    ciphertext_len(size)?;
     let count = segments(size);
-    if count > u64::from(u32::MAX) {
-        return Err(FileError::TooLarge);
-    }
     let cipher = cipher(&key);
     let mut sealed = Vec::with_capacity(SEGMENT + TAG);
     for index in 0..count {
@@ -143,7 +149,7 @@ fn cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {
 
 fn nonce(index: u64, last: bool) -> Nonce {
     let mut nonce = [0; 12];
-    // `index` fits: callers check the segment count against u32::MAX.
+    // `index` fits: callers check the size against `MAX_SIZE`.
     nonce[7..11].copy_from_slice(&(index as u32).to_be_bytes());
     nonce[11] = u8::from(last);
     Nonce::from(nonce)
@@ -213,15 +219,33 @@ mod tests {
         ] {
             let data = content(len);
             let sealed = seal(KEY, &data).await;
-            assert_eq!(sealed.len() as u64, ciphertext_len(len as u64), "len {len}");
+            let expected = ciphertext_len(len as u64).unwrap();
+            assert_eq!(sealed.len() as u64, expected, "len {len}");
             assert_eq!(open(KEY, len as u64, &sealed).await.unwrap(), data);
         }
         assert_eq!(
-            ciphertext_len(0),
+            ciphertext_len(0).unwrap(),
             TAG as u64,
             "an empty file is one empty segment"
         );
-        assert_eq!(ciphertext_len(SEGMENT as u64), (SEGMENT + TAG) as u64);
+        assert_eq!(
+            ciphertext_len(SEGMENT as u64).unwrap(),
+            (SEGMENT + TAG) as u64
+        );
+    }
+
+    #[test]
+    fn sizes_beyond_the_segment_counter_are_refused() {
+        let largest = ciphertext_len(MAX_SIZE).unwrap();
+        assert_eq!(largest, MAX_SIZE + u64::from(u32::MAX) * TAG as u64);
+        assert!(i64::try_from(largest).is_ok());
+        for size in [MAX_SIZE + 1, u64::MAX] {
+            assert!(matches!(ciphertext_len(size), Err(FileError::TooLarge)));
+            assert!(matches!(
+                encrypt(KEY, size, io::Cursor::new(Vec::new())),
+                Err(FileError::TooLarge)
+            ));
+        }
     }
 
     #[tokio::test]

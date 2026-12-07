@@ -144,13 +144,16 @@ async fn undecodable_operations_are_not_delivered() {
     // The rogue operation reached alice's node and went through its pipeline before the marker,
     // which alice publishes afterwards into the same, sequential pipeline.
     wait_for_operation(&alice, injected).await;
-    alice.publish(room, RoomOp::Leave).await.unwrap();
+    alice
+        .publish(room, RoomOp::Leave { generation: 0 })
+        .await
+        .unwrap();
 
     tokio::time::timeout(TIMEOUT, async {
         while let Some(event) = events.recv().await {
             if let NodeEvent::Operation { author, op, .. } = event {
                 assert_eq!(author, alice.id(), "the rogue operation was delivered");
-                if op == RoomOp::Leave {
+                if op == (RoomOp::Leave { generation: 0 }) {
                     return;
                 }
             }

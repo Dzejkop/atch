@@ -10,10 +10,13 @@
 //! here, `failed` after an attempt failed (retried after [`RETRY_DELAYS`], then left until asked
 //! again). Files are queued again on start and whenever
 //! `file save` asks for one that is not here; a request for a file that is waiting to retry
-//! retries it at once. Only the sender serves a file, so it must be online for the transfer.
+//! retries it at once. At most [`MAX_CONCURRENT_FETCHES`] transfers run at a time. Offers name
+//! only the sender's endpoint, so the sender must be online for the transfer.
 //!
-//! Saving decrypts from the blob store into a new temporary file next to the target and links it
-//! into place only once all of it authenticated, never replacing anything at the target.
+//! Saving decrypts from the blob store into a new temporary file (mode 0600: it holds plaintext
+//! before all of it authenticated) next to the target, and links it into place only once all of
+//! it authenticated, never replacing anything at the target; the temporary file is removed
+//! whatever happens.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +49,9 @@ const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(60),
     Duration::from_secs(180),
 ];
+
+/// Most files fetched at the same time; the others wait for a slot.
+pub(super) const MAX_CONCURRENT_FETCHES: usize = 4;
 
 /// How long `file save` waits for a fetch unless the request says otherwise.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -205,6 +211,12 @@ impl Daemon {
             return Ok(());
         };
         if file.status != FileStatus::Ready {
+            let ciphertext_len = files::ciphertext_len(file.size).map_err(|err| err.to_string())?;
+            let _slot = self
+                .fetch_slots
+                .acquire()
+                .await
+                .map_err(|err| err.to_string())?;
             if file.status != FileStatus::Fetching {
                 self.set_file_status(id, FileStatus::Fetching)
                     .await
@@ -212,7 +224,7 @@ impl Daemon {
             }
             let started = std::time::Instant::now();
             self.blobs
-                .fetch(file.blob, files::ciphertext_len(file.size), &file.provider)
+                .fetch(file.blob, ciphertext_len, &file.provider)
                 .await
                 .map_err(|err| err.to_string())?;
             info!(file = %id.short(), size = file.size, "fetched file in {:.2?}", started.elapsed());
@@ -340,29 +352,35 @@ async fn write_new(
     target: &Path,
     write: impl AsyncFnOnce(&mut tokio::fs::File) -> Result<(), FileError>,
 ) -> Result<(), RpcError> {
-    let tmp = temporary_sibling(target)?;
+    let tmp = Temporary(temporary_sibling(target)?);
     let cannot_write =
         |err: std::io::Error| internal(format!("cannot write {}: {err}", target.display()));
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)
+        .mode(0o600)
+        .open(&tmp.0)
         .await
         .map_err(cannot_write)?;
-    let written = async {
-        write(&mut output).await?;
-        output.sync_all().await.map_err(cannot_write)?;
-        drop(output);
-        tokio::fs::hard_link(&tmp, target)
-            .await
-            .map_err(|err| match err.kind() {
-                std::io::ErrorKind::AlreadyExists => already_exists(target),
-                _ => cannot_write(err),
-            })
+    write(&mut output).await?;
+    output.sync_all().await.map_err(cannot_write)?;
+    drop(output);
+    tokio::fs::hard_link(&tmp.0, target)
+        .await
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::AlreadyExists => already_exists(target),
+            _ => cannot_write(err),
+        })
+}
+
+/// A temporary file, removed when this is dropped: on success (after it was linked into
+/// place), on failure, and if the request is abandoned half way.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    .await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    written
 }
 
 /// A fresh hidden name next to `target`.
@@ -379,4 +397,36 @@ fn already_exists(target: &Path) -> RpcError {
         "{} already exists; refusing to overwrite",
         target.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// The temporary file is private from the start and gone afterwards, whether writing
+    /// succeeds or fails.
+    #[tokio::test]
+    async fn saving_goes_through_a_private_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let listing = || std::fs::read_dir(dir.path()).unwrap().count();
+        for fail in [false, true] {
+            let target = dir.path().join(format!("out-{fail}"));
+            let before = listing();
+            let result = write_new(&target, async |file| {
+                let mode = file.metadata().await?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+                assert_eq!(listing(), before + 1, "the temporary file");
+                match fail {
+                    true => Err(FileError::Corrupt),
+                    false => Ok(()),
+                }
+            })
+            .await;
+            assert_eq!(result.is_ok(), !fail);
+            assert_eq!(target.exists(), !fail);
+        }
+        assert_eq!(listing(), 1, "the saved file, no leftovers");
+    }
 }

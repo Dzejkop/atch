@@ -9,9 +9,10 @@
 //! p2panda's node does not expose its iroh endpoint, so blobs get their own: a second iroh
 //! endpoint with its own persisted key (`key.rs`), the same relays as the node and no address
 //! lookup service; it rebinds the UDP ports it had before a restart (`port.rs`) so that the
-//! direct addresses in earlier offers stay valid. It serves every blob in the store to anyone who asks by hash (no access
-//! control: the hash is only known to room members, and the content is ciphertext) and fetches
-//! blobs directly from the endpoint a file offer names (`addr.rs`).
+//! direct addresses in earlier offers stay valid. It serves every blob in the store, ours and
+//! those we fetched, to anyone who asks by hash (no access control: the hash is only known to
+//! room members, and the content is ciphertext) and fetches blobs directly from the endpoint a
+//! file offer names (`addr.rs`).
 //!
 //! The store is iroh-blobs' file system store under `blobs/`, with garbage collection off:
 //! blobs stay until the data dir is deleted.
@@ -32,6 +33,7 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::api::remote::GetProgressItem;
+use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest};
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobsProtocol, Hash};
 use thiserror::Error;
@@ -99,15 +101,22 @@ impl Blobs {
         let key = key::load_or_create(key_path)?;
         let ports_path = key_path.with_extension("port");
         let remembered = port::Ports::load(&ports_path);
+        // IPv4 is required and IPv6 optional, so a failure is IPv4's port: keep IPv6's.
         let endpoint = match bind(&key, &relay_mode, remembered).await {
             Ok(endpoint) => endpoint,
-            Err(err) if remembered != port::Ports::default() => {
-                tracing::warn!(%err, ?remembered, "cannot rebind the blobs ports; offers made before this restart are only reachable through a relay");
-                bind(&key, &relay_mode, port::Ports::default()).await?
+            Err(err) if remembered.v4 != 0 => {
+                tracing::warn!(%err, port = remembered.v4, "cannot rebind the blobs IPv4 port");
+                let fallback = port::Ports {
+                    v4: 0,
+                    ..remembered
+                };
+                bind(&key, &relay_mode, fallback).await?
             }
             Err(err) => return Err(err),
         };
-        port::Ports::of(&endpoint.bound_sockets()).save(&ports_path);
+        let bound = port::Ports::of(&endpoint.bound_sockets());
+        bound.warn_if_moved(remembered);
+        bound.save(&ports_path);
         let router = Router::builder(endpoint)
             .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
             .spawn();
@@ -146,23 +155,39 @@ impl Blobs {
     }
 
     /// Fetches `blob`, which must be `size` bytes, from `provider` (resuming what an earlier
-    /// attempt stored). Returns once it is complete and durably stored.
+    /// attempt stored). Returns once it is complete and durably stored. Only the first `size`
+    /// bytes are ever requested, so however often it is retried, no more than that (rounded up
+    /// to a 1 KiB chunk) is stored for a blob that turns out to be larger.
     pub async fn fetch(
         &self,
         blob: BlobId,
         size: u64,
         provider: &BlobProvider,
     ) -> Result<(), BlobsError> {
-        if self.has(blob).await? {
-            return Ok(());
+        match self.store.blobs().status(hash(blob)).await.map_err(local)? {
+            BlobStatus::Complete { size: stored } if stored == size => return Ok(()),
+            BlobStatus::Complete { .. } => return Err(BlobsError::WrongSize { expected: size }),
+            _ => {}
         }
+        let request = GetRequest::blob_ranges(hash(blob), ChunkRanges::bytes(..size));
+        let missing = self
+            .store
+            .remote()
+            .local_for_request(request)
+            .await
+            .map_err(local)?
+            .missing();
         let addr = addr::to_endpoint_addr(provider)?;
         let connecting = self.router.endpoint().connect(addr, iroh_blobs::ALPN);
         let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
             .map_err(|_| BlobsError::Unreachable("timed out".into()))?
             .map_err(|err| BlobsError::Unreachable(err.to_string()))?;
-        let mut progress = self.store.remote().fetch(connection, hash(blob)).stream();
+        let mut progress = self
+            .store
+            .remote()
+            .execute_get(connection, missing)
+            .stream();
         while let Some(item) = progress.next().await {
             match item {
                 // Payload bytes of this request; more than the whole blob means it is not ours.
@@ -177,7 +202,11 @@ impl Blobs {
         match self.store.blobs().status(hash(blob)).await.map_err(local)? {
             BlobStatus::Complete { size: stored } if stored == size => {}
             BlobStatus::Complete { .. } => return Err(BlobsError::WrongSize { expected: size }),
-            _ => return Err(BlobsError::Transfer("the provider stopped early".into())),
+            _ => {
+                return Err(BlobsError::Transfer(
+                    "the provider stopped early, or its blob is larger than offered".into(),
+                ));
+            }
         }
         self.store.sync_db().await.map_err(local)
     }
