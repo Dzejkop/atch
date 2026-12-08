@@ -30,7 +30,9 @@ getrandom = "0.3.4"
 # (`src/blobs/`). Same iroh release as p2panda-net, so the tree has one iroh.
 iroh = { version = "1.6.0", default-features = false, features = ["tls-ring"] }
 iroh-blobs = { version = "0.105.0", default-features = false, features = ["fs-store"] }
-p2panda = "0.8.2"
+# `test_utils` only exposes accessors on `Node`; we need `sync_block_list()` (member-only
+# sync, src/node/), which 0.8.2 has no other public way to reach.
+p2panda = { version = "0.8.2", features = ["test_utils"] }
 p2panda-core = "0.8.2"
 p2panda-stream = "0.8.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
@@ -49,8 +51,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 vodozemac = { version = "0.12.0", features = ["experimental-session-config"] }
 
 [dev-dependencies]
-# Node-level tests inspect p2panda's operation store (`Node::store` needs `test_utils`).
-p2panda = { version = "0.8.2", features = ["test_utils"] }
 # Node-level tests watch the sync block list's verdicts (`SyncBlockListEvent`).
 p2panda-net = "0.8.2"
 p2panda-store = "0.8.2"
